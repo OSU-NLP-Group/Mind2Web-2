@@ -19,5 +19,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: uv sync --locked
+      - name: Install the browser
+        run: uv run patchright install --with-deps --no-shell chromium
       - name: Run tests
         run: uv run pytest -q

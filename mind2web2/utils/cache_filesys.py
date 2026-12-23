@@ -19,7 +19,6 @@ changed since.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
@@ -31,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Literal, NamedTuple, Optional, Tuple
+from typing import Dict, Iterator, List, Literal, NamedTuple, Optional, Sequence, Tuple
 
 from PIL import Image
 
@@ -144,11 +143,12 @@ class CacheFileSys:
 
     # ------------------------------------------------------------------ changes
 
-    def put_web(self, url: str, text: str, screenshot: str | bytes, final_url: Optional[str] = None) -> Entry:
+    def put_web(self, url: str, text: str, *screenshot: bytes, final_url: Optional[str] = None) -> Entry:
         """Store a web page for ``url``, in place of what its entry held.
 
-        ``screenshot`` is an image or its base64 encoding, and ``final_url`` the
-        URL that the page was served at, after redirects.
+        ``screenshot`` is one image, or several that show the page from top to
+        bottom, and ``final_url`` the URL that the page was served at, after
+        redirects.  Raises ``ValueError`` if an image cannot be read.
         """
         files = {".txt": text.encode("utf-8", errors="replace"), ".jpg": _to_jpeg(screenshot)}
         return self._store("web", url, files, final_url)
@@ -309,18 +309,17 @@ def _write(path: Path, data: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _to_jpeg(screenshot: str | bytes) -> bytes:
-    """An image, or its base64 encoding, as a JPEG, with transparency on white; data that is no image stays as it is."""
-    if isinstance(screenshot, str):
-        screenshot = base64.b64decode(screenshot.partition("base64,")[2] or screenshot)
+def _to_jpeg(parts: Sequence[bytes]) -> bytes:
+    """Images one below the other as a JPEG, with transparency on white."""
     try:
-        with Image.open(io.BytesIO(screenshot)) as image:
-            if image.mode in ("RGBA", "LA", "P"):
-                image = image.convert("RGBA")
-                image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
-            buffer = io.BytesIO()
-            image.convert("RGB").save(buffer, format="JPEG", quality=85, optimize=True)
-            return buffer.getvalue()
-    except Exception as exc:
-        logger.warning("A screenshot could not be converted to JPEG: %s", exc)
-        return screenshot
+        images = [Image.open(io.BytesIO(part)).convert("RGBA") for part in parts]
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"The screenshot cannot be read: {exc}") from exc
+    picture = Image.new("RGB", (max(image.width for image in images), sum(image.height for image in images)), "white")
+    top = 0
+    for image in images:
+        picture.paste(image, (0, top), mask=image)
+        top += image.height
+    buffer = io.BytesIO()
+    picture.save(buffer, format="JPEG", quality=85, optimize=True)
+    return buffer.getvalue()

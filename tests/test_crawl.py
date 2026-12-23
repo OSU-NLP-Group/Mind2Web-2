@@ -1,24 +1,19 @@
-"""URL discovery for the crawl, and the ``mind2web2 cache`` command.
-
-Pages come from a local server, and the browser is replaced by a stub.
-"""
+"""URL discovery for the crawl, and the ``mind2web2 cache`` command.  The browser is replaced by a stub."""
 from __future__ import annotations
 
 import asyncio
-import base64
-import io
 import logging
 import re
 from urllib.parse import urlsplit
 
 import pytest
-from PIL import Image
+from patchright.async_api import Error as PlaywrightError
 
-from local_site import LocalSite, Route
+from judging import png
 from mind2web2 import cli, crawl
 from mind2web2.cli import cache as cache_command
 from mind2web2.crawl import cited_pages
-from mind2web2.utils.cache_filesys import CacheFileSys, Entry
+from mind2web2.utils.cache_filesys import CacheFileSys
 from mind2web2.utils.page_info_retrieval import Capture
 
 LOGGER = logging.getLogger("test")
@@ -47,25 +42,6 @@ def test_the_cited_pages_are_merged_across_the_answers_with_the_best_spelling_fi
     assert cited_pages(tmp_path / "answers", "agent", "no_such_task") == []
 
 
-def test_a_crawl_processes_a_bounded_number_of_urls_at_a_time(tmp_path, monkeypatch):
-    active = peak = 0
-
-    async def capture_page(urls, cache, browser, logger):
-        nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
-        await asyncio.sleep(0.01)
-        active -= 1
-        return Entry(urls[0], "web", file="x")
-
-    monkeypatch.setattr(crawl, "capture_page", capture_page)
-    write_answers(tmp_path, [" ".join(f"https://example.com/{i}" for i in range(20))])
-    [report] = asyncio.run(crawl.cache_answers(
-        "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=None,
-        logger=LOGGER, show_progress=False, max_concurrent_urls=3))
-    assert (report.urls, report.outcomes["stored"], peak) == (20, 20, 3)
-
-
 # ------------------------------------------------------------------ spellings of one page
 
 class CaseSensitiveSite:
@@ -89,15 +65,10 @@ class CaseSensitiveSite:
             return Capture(error="navigation failed: net::ERR_NAME_NOT_RESOLVED")
         if host in self.refusing:
             return Capture(error="blocked: HTTP 403", blocked=True, status=403)
-        return Capture(screenshot_b64=png_b64(), text=self.pages.get(url, "404 Not Found"))
+        return Capture(screenshot=[png()], text=self.pages.get(url, "404 Not Found"))
 
 
-async def not_a_pdf(url, *args, **kwargs):
-    return False
-
-
-def crawl_task(tmp_path, monkeypatch, browser, retry_failed: bool = False) -> crawl.TaskCrawl:
-    monkeypatch.setattr(crawl, "is_pdf", not_a_pdf)
+def crawl_task(tmp_path, browser, retry_failed: bool = False) -> crawl.TaskCrawl:
     [report] = asyncio.run(crawl.cache_answers(
         "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=browser,
         logger=LOGGER, show_progress=False, retry_failed=retry_failed))
@@ -118,12 +89,12 @@ def served(tmp_path, url: str) -> str:
 REAL, BROKEN = "https://www.docs.test/Docs/Page", "https://docs.test/docs/page"  # differ in letter case
 
 
-def test_pages_whose_urls_differ_in_letter_case_are_crawled_separately(tmp_path, monkeypatch):
+def test_pages_whose_urls_differ_in_letter_case_are_crawled_separately(tmp_path):
     site = CaseSensitiveSite({REAL: "The documentation page"})
     write_answers(tmp_path, [f"Source: {BROKEN}"])
-    crawl_task(tmp_path, monkeypatch, site)
+    crawl_task(tmp_path, site)
     write_answers(tmp_path, [f"Source: {BROKEN}", f"Source: {REAL}"])  # an answer added after the first crawl
-    report = crawl_task(tmp_path, monkeypatch, site)
+    report = crawl_task(tmp_path, site)
     assert (report.urls, dict(report.outcomes)) == (2, {"cached": 1, "stored": 1})
     assert (served(tmp_path, REAL), served(tmp_path, BROKEN)) == ("The documentation page", "404 Not Found")
 
@@ -131,31 +102,31 @@ def test_pages_whose_urls_differ_in_letter_case_are_crawled_separately(tmp_path,
 WITH_WWW, BARE = "https://www.site.test/Docs/Page", "https://site.test/Docs/Page"
 
 
-def test_when_a_capture_fails_the_other_spellings_of_the_page_are_tried(tmp_path, monkeypatch):
+def test_when_a_capture_fails_the_other_spellings_of_the_page_are_tried(tmp_path):
     site = CaseSensitiveSite({WITH_WWW: "The documentation page"}, unresolvable=("site.test",))
     write_answers(tmp_path, [f"Source: {WITH_WWW}", f"Source: {BARE}"])
-    report = crawl_task(tmp_path, monkeypatch, site)
+    report = crawl_task(tmp_path, site)
     assert (report.urls, dict(report.outcomes), site.urls) == (1, {"stored": 1}, [BARE, WITH_WWW])
     assert (served(tmp_path, WITH_WWW), served(tmp_path, BARE)) == ("The documentation page",) * 2
 
 
-def test_a_page_none_of_whose_spellings_can_be_captured_gets_one_failure_record(tmp_path, monkeypatch):
+def test_a_page_none_of_whose_spellings_can_be_captured_gets_one_failure_record(tmp_path):
     site = CaseSensitiveSite({}, unresolvable=("site.test",), refusing=("www.site.test",))
     write_answers(tmp_path, [f"Source: {WITH_WWW}", f"Source: {BARE}"])
-    report = crawl_task(tmp_path, monkeypatch, site)
-    assert (dict(report.outcomes), site.urls) == ({"failed": 1}, [BARE, WITH_WWW] * 2)  # retried once: not all refused
+    report = crawl_task(tmp_path, site)
+    assert (dict(report.outcomes), site.urls) == ({"failed": 1}, [BARE, WITH_WWW] * 2)  # tried once more at the end
     [entry] = task_cache(tmp_path).entries()
     assert (entry.url, entry.reason, entry.blocked, entry.attempts) == (
         BARE, f"navigation failed: net::ERR_NAME_NOT_RESOLVED; {WITH_WWW}: blocked: HTTP 403", False, 2)
 
     site = CaseSensitiveSite({}, refusing=("site.test", "www.site.test"))
-    assert dict(crawl_task(tmp_path, monkeypatch, site).outcomes) == {"skipped": 1}
-    report = crawl_task(tmp_path, monkeypatch, site, retry_failed=True)
-    assert (dict(report.outcomes), site.urls) == ({"blocked": 1}, [BARE, WITH_WWW])  # every spelling refused
+    assert dict(crawl_task(tmp_path, site).outcomes) == {"skipped": 1}
+    report = crawl_task(tmp_path, site, retry_failed=True)
+    assert (dict(report.outcomes), site.urls) == ({"blocked": 1}, [BARE, WITH_WWW] * 2)  # every spelling refused
     assert task_cache(tmp_path).lookup(BARE).blocked
 
 
-def test_the_crawl_captures_the_pages_that_only_the_cache_lists(tmp_path, monkeypatch):
+def test_the_crawl_captures_the_pages_that_only_the_cache_lists(tmp_path):
     """The Cache Manager adds pages as pending, and evaluation records failures for the pages it captures live."""
     cited, asked_for, failed = (f"https://docs.test/{name}" for name in ("cited", "Asked-For", "Seen-In-Evaluation"))
     write_answers(tmp_path, [f"Source: {cited}"])
@@ -165,15 +136,15 @@ def test_the_crawl_captures_the_pages_that_only_the_cache_lists(tmp_path, monkey
     cache.record_failure(failed, "navigation failed: no response within 30s")
     site = CaseSensitiveSite({url: f"Page {url}" for url in (cited, asked_for, failed)})
 
-    report = crawl_task(tmp_path, monkeypatch, site)
+    report = crawl_task(tmp_path, site)
     assert (report.urls, dict(report.outcomes), site.urls) == (2, {"skipped": 1, "stored": 1}, [asked_for])
     write_answers(tmp_path, ["No sources."])  # a task whose answers cite nothing still has its failures retried
-    report = crawl_task(tmp_path, monkeypatch, site, retry_failed=True)
+    report = crawl_task(tmp_path, site, retry_failed=True)
     assert (report.urls, dict(report.outcomes), sorted(site.urls[1:])) == (2, {"stored": 2}, sorted([cited, failed]))
     assert served(tmp_path, failed) == f"Page {failed}"
 
 
-def test_a_task_that_cannot_be_read_does_not_stop_the_others(tmp_path, monkeypatch):
+def test_a_task_that_cannot_be_read_does_not_stop_the_others(tmp_path):
     for task_id in ("broken_index", "broken_answer", "fine"):
         answer = tmp_path / "answers" / "agent" / task_id / "answer_1.md"
         answer.parent.mkdir(parents=True)
@@ -183,7 +154,6 @@ def test_a_task_that_cannot_be_read_does_not_stop_the_others(tmp_path, monkeypat
     (tmp_path / "answers" / "agent" / "broken_answer" / "answer_1.md").write_bytes(b"\xff\xfe not UTF-8")
 
     site = CaseSensitiveSite({"https://fine.test/page": "A page"})
-    monkeypatch.setattr(crawl, "is_pdf", not_a_pdf)
     reports = asyncio.run(crawl.cache_answers(
         "agent", ["broken_index", "broken_answer", "fine"], answers_root=tmp_path / "answers",
         cache_root=tmp_path / "cache", browser=site, logger=LOGGER, show_progress=False))
@@ -194,12 +164,6 @@ def test_a_task_that_cannot_be_read_does_not_stop_the_others(tmp_path, monkeypat
 
 
 # ------------------------------------------------------------------ the cache command
-
-def png_b64() -> str:
-    buffer = io.BytesIO()
-    Image.new("RGB", (40, 30), (0, 128, 255)).save(buffer, format="PNG")
-    return base64.b64encode(buffer.getvalue()).decode()
-
 
 class StubBrowser:
     """Stands in for ``BatchBrowserManager``: refuses "/forbidden", raises on "/boom", captures the rest."""
@@ -212,16 +176,19 @@ class StubBrowser:
         self.stopped = 0
         StubBrowser.instances.append(self)
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.stopped += 1
+
     async def capture(self, url, logger):
         self.urls.append(url)
         if url.endswith("/forbidden"):
             return Capture(error="blocked: HTTP 403", blocked=True, status=403)
         if url.endswith("/boom"):
             raise RuntimeError("unexpected")
-        return Capture(screenshot_b64=png_b64(), text=f"Page at {url}")
-
-    async def stop(self):
-        self.stopped += 1
+        return Capture(screenshot=[png()], text=f"Page at {url}")
 
 
 def run_cache(tmp_path, *options: str) -> int:
@@ -237,20 +204,19 @@ def task_row(out: str) -> list[int]:
 
 def test_cache_command_stores_pages_and_reports_outcomes(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cache_command, "BatchBrowserManager", StubBrowser)
-    with LocalSite({"/article": Route(body=b"<html><body>An article</body></html>")}) as site:
-        article, forbidden = site.url("/article"), site.url("/forbidden")
-        write_answers(tmp_path, [f"See {article} and {forbidden}."])
+    article, forbidden = "https://a.example/article", "https://a.example/forbidden"
+    write_answers(tmp_path, [f"See {article} and {forbidden}."])
 
-        assert run_cache(tmp_path, "--max-pages", "2") == 0
-        out = capsys.readouterr().out
-        assert task_row(out) == [2, 0, 0, 1, 0, 1, 0]
-        assert "1 URLs could not be captured" in out
-        browser = StubBrowser.instances[-1]
-        assert (browser.kwargs["max_concurrent_pages"], browser.kwargs["headless"], browser.stopped) == (2, False, 1)
+    assert run_cache(tmp_path, "--max-pages", "2") == 0
+    out = capsys.readouterr().out
+    assert task_row(out) == [2, 0, 0, 1, 0, 1, 0]
+    assert "1 URLs could not be captured" in out
+    browser = StubBrowser.instances[-1]
+    assert (browser.kwargs["max_concurrent_pages"], browser.kwargs["headless"], browser.stopped) == (2, True, 1)
 
-        assert run_cache(tmp_path) == 0  # a second crawl reuses the cache and the failure record
-        assert task_row(capsys.readouterr().out) == [2, 1, 1, 0, 0, 0, 0]
-        assert StubBrowser.instances[-1].urls == []
+    assert run_cache(tmp_path) == 0  # a second crawl reuses the cache and the failure record
+    assert task_row(capsys.readouterr().out) == [2, 1, 1, 0, 0, 0, 0]
+    assert StubBrowser.instances[-1].urls == []
 
     cache = task_cache(tmp_path)
     assert (cache.lookup(article).type, cache.lookup(forbidden).reason) == ("web", "blocked: HTTP 403")
@@ -258,14 +224,26 @@ def test_cache_command_stores_pages_and_reports_outcomes(tmp_path, monkeypatch, 
 
 def test_cache_command_exit_status(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cache_command, "BatchBrowserManager", StubBrowser)
-    with LocalSite({}) as site:
-        write_answers(tmp_path, [f"See {site.url('/boom')}."])
-        assert run_cache(tmp_path) == 1  # a URL raised an unexpected error
+    write_answers(tmp_path, ["See https://a.example/boom."])
+    assert run_cache(tmp_path) == 1  # a URL raised an unexpected error
     assert task_row(capsys.readouterr().out) == [1, 0, 0, 0, 0, 0, 1]
 
     assert run_cache(tmp_path, "--task", "other") == 1  # no answers for the task
     assert run_cache(tmp_path, "--task-list", str(tmp_path / "missing.csv")) == 1
     assert "Cannot read the task list" in capsys.readouterr().err
+
+
+def test_cache_command_says_how_to_install_a_missing_browser(tmp_path, monkeypatch, capsys):
+    class MissingBrowser(StubBrowser):
+        async def __aenter__(self):
+            raise PlaywrightError("BrowserType.launch: Executable doesn't exist")
+
+    monkeypatch.setattr(cache_command, "BatchBrowserManager", MissingBrowser)
+    write_answers(tmp_path, ["See https://a.example/article."])
+    assert run_cache(tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "patchright install --no-shell chromium" in err and "Executable doesn't exist" in err
+    assert task_cache(tmp_path).entries() == []  # not recorded as failures of the pages
 
 
 @pytest.mark.parametrize("option", ["--max-pages", "--attempts"])
@@ -293,9 +271,8 @@ def test_cache_command_skips_tasks_without_answer_files(tmp_path, monkeypatch, c
 
     assert run_cache(tmp_path) == 1  # no selected task has answers
     assert "No answer_<k>.md files found" in capsys.readouterr().err
-    with LocalSite({"/article": Route(body=b"<html><body>An article</body></html>")}) as site:
-        write_answers(tmp_path, [f"See {site.url('/article')}."])
-        assert run_cache(tmp_path) == 0
+    write_answers(tmp_path, ["See https://a.example/article."])
+    assert run_cache(tmp_path) == 0
     out = capsys.readouterr().out
     assert "Skipping 1 tasks that have no answer_<k>.md files" in out and "\nold_layout " not in out
     assert task_row(out) == [1, 0, 0, 1, 0, 0, 0]

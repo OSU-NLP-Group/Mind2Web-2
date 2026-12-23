@@ -20,17 +20,5 @@ Tools for interacting with external services during evaluation. These are used b
 - `calculate_travel_time(addr1, addr2, mode)`: Travel time in seconds
 - Requires `GOOGLE_MAPS_API_KEY` env var
 
-### tool_pdf.py — PDF Detection, Download & Parsing
-All network calls are asynchronous (`httpx`), bounded in time, and never block the event loop.
-
-**`is_pdf(url)`**: true when the URL looks like a PDF (`.pdf` suffix and path or query patterns such as `arxiv.org/pdf/`; no network). Otherwise one streamed GET, bounded by 10 s, checks for a PDF `Content-Type` or the `%PDF-` signature in the first KiB. Network errors and timeouts count as "not a PDF".
-
-**`download_pdf(url)`**: `(bytes, final_url)`, or `None` unless the response is a PDF, so that an HTML page behind a PDF-looking URL is loaded in the browser instead. arXiv URLs are tried again on `export.arxiv.org`. A download is abandoned after 60 s or beyond 100 MB.
-
-**`pdf_pages(data, width)`**: yields the text of each page (up to 1000) with an image of it (up to 50). It is synchronous, so run it in a worker thread.
-
 ## Usage Context
-These tools are primarily used in:
-- `pages.py`, for PDF detection, download, and reading
-- `crawl.py` for pre-caching PDF content
-- Individual eval scripts that need Google Maps or arXiv data
+Eval scripts that need Google Maps or arXiv data use these tools; the framework itself does not.

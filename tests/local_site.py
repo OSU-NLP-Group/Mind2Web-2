@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 HTML = {"Content-Type": "text/html; charset=utf-8"}
 
@@ -27,15 +27,21 @@ class Route:
 
 
 class LocalSite:
-    """Serves ``routes`` (by path) on 127.0.0.1 while used as a context manager; other paths get a 404."""
+    """Serves ``routes`` (by path) on 127.0.0.1 while used as a context manager; other paths get a 404.
+
+    ``requests`` lists the path and the headers of every request, in order.
+    """
 
     def __init__(self, routes: Dict[str, Route]):
         site = self
         self.routes = routes
+        self.requests: List[Tuple[str, Dict[str, str]]] = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                route = site.routes.get(self.path.split("?")[0]) or Route(404, b"<title>Not found</title>Not found")
+                path = self.path.split("?")[0]
+                site.requests.append((path, dict(self.headers.items())))
+                route = site.routes.get(path) or Route(404, b"<title>Not found</title>Not found")
                 if route.respond is not None:
                     route = route.respond(self)
                 time.sleep(route.delay)

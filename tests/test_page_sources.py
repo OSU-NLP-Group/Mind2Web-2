@@ -1,42 +1,27 @@
-"""Where evaluation and the crawler get pages (the cache, failure records, PDF downloads, or the browser), and how
-evaluation prepares a page for the judge.
+"""Where evaluation and the crawler get pages (the cache, failure records, or the browser), and how evaluation
+prepares a page for the judge.
 
-Network calls go to a local server; the browser is replaced by a stub that
-returns a scripted capture.
+The browser is replaced by a stub that returns a scripted capture.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import io
+from dataclasses import replace
 
-import pymupdf
 import pytest
 from PIL import Image
 from pydantic import BaseModel
 
-from judging import LOGGER, ScriptedJudge, on_judge, page_cache, page_loader, png
-from local_site import LocalSite, Route
-from mind2web2.api_tools import tool_pdf
+from judging import LOGGER, ScriptedJudge, on_judge, page_cache, page_loader, pdf_bytes, png
 from mind2web2.config import EvaluatorConfig
 from mind2web2.crawl import cache_answers, capture_page
 from mind2web2.eval_toolkit import Extractor, empty_extraction
 from mind2web2.pages import TRUNCATION_MARKER, Page, split_screenshot, truncate
+from mind2web2.utils import pdf
 from mind2web2.utils.cache_filesys import CacheFileSys
 from mind2web2.utils.page_info_retrieval import Capture
-
-
-def png_b64() -> str:
-    return base64.b64encode(png()).decode()
-
-
-def pdf_bytes(*pages: str, size: tuple[int, int] = (600, 800)) -> bytes:
-    doc = pymupdf.open()
-    for text in pages:
-        doc.new_page(width=size[0], height=size[1]).insert_text((72, 72), text)
-    data = doc.tobytes()
-    doc.close()
-    return data
 
 
 def load(cache, url: str, browser=None, config: EvaluatorConfig | None = None) -> Page | None:
@@ -60,12 +45,8 @@ class StubBrowser:
         return self.result
 
 
-PAGES = {
-    "/article": Route(body=b"<html><body>An article</body></html>"),
-    "/paper": Route(body=pdf_bytes("Findings of the paper"), headers={"Content-Type": "application/pdf"}),
-    "/landing.pdf": Route(body=b"<html><body>Log in to read this paper</body></html>"),
-}
-REDIRECTING_PAGES = PAGES | {"/paper-link.pdf": Route(302, headers={"Location": "/paper"})}
+LIVE = Capture(screenshot=[png()], text="Live page", status=200)
+ARTICLE, PAPER = "https://example.com/article", "https://example.com/paper"
 
 
 # ------------------------------------------------------------------ evaluation: where a page comes from
@@ -73,7 +54,7 @@ REDIRECTING_PAGES = PAGES | {"/paper-link.pdf": Route(302, headers={"Location": 
 def test_evaluation_does_not_capture_a_url_whose_capture_failed(tmp_path):
     cache = CacheFileSys(tmp_path)
     cache.record_failure("https://example.com/blocked", "blocked: HTTP 403", blocked=True)
-    browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="must not be used"))
+    browser = StubBrowser(LIVE)
     assert load(cache, "https://example.com/blocked/", browser) is None
     assert browser.urls == []
 
@@ -101,56 +82,38 @@ def test_extracting_from_an_unavailable_page_gives_empty_values(tmp_path):
 def test_evaluation_records_a_failed_live_capture_and_does_not_retry_it(tmp_path):
     cache = CacheFileSys(tmp_path)
     browser = StubBrowser(Capture(error="navigation failed: net::ERR_CONNECTION_REFUSED"))
-    with LocalSite(PAGES) as site:
-        url = site.url("/article")
-        assert load(cache, url, browser) is None
-        assert load(cache, url, browser) is None
-    assert browser.urls == [url]
-    assert CacheFileSys(tmp_path).lookup(url).reason == "navigation failed: net::ERR_CONNECTION_REFUSED"
+    assert load(cache, ARTICLE, browser) is None
+    assert load(cache, ARTICLE, browser) is None
+    assert browser.urls == [ARTICLE]
+    assert CacheFileSys(tmp_path).lookup(ARTICLE).reason == "navigation failed: net::ERR_CONNECTION_REFUSED"
 
 
-def test_evaluation_stores_live_captures_and_pdf_downloads(tmp_path):
-    cache = CacheFileSys(tmp_path)
-    browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200))
-    with LocalSite(PAGES) as site:
-        urls = {path: site.url(path) for path in PAGES}
-        article, paper, _ = (load(cache, url, browser) for url in urls.values())
-
-    assert article.text == "Live page" and images(article)[0].format == "JPEG"
-    assert "Findings of the paper" in paper.text
-    reopened = CacheFileSys(tmp_path)
-    assert {path: reopened.lookup(url).type for path, url in urls.items()} == {
-        "/article": "web", "/paper": "pdf", "/landing.pdf": "web"}
-    assert browser.urls == [urls["/article"], urls["/landing.pdf"]]  # the fake PDF was loaded in the browser
-
-
-def test_evaluation_stores_a_redirected_page_once_and_records_its_final_url(tmp_path):
+def test_evaluation_stores_what_it_captures_live_with_the_url_it_ended_at(tmp_path):
     cache = CacheFileSys(tmp_path)
     final = "https://example.org/landed"
-    browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200, final_url=final))
-    with LocalSite(REDIRECTING_PAGES) as site:
-        link, paper = site.url("/paper-link.pdf"), site.url("/paper")
-        load(cache, "https://example.com/moved", browser)
-        assert "Findings of the paper" in load(cache, link, browser).text
+    page = StubBrowser(replace(LIVE, final_url=final))
+    article = load(cache, ARTICLE, page)
+    assert article.text == "Live page" and images(article)[0].format == "JPEG"
+    paper = load(cache, PAPER, StubBrowser(Capture(pdf=pdf_bytes("Findings of the paper"), final_url=PAPER + ".pdf")))
+    assert "Findings of the paper" in paper.text
 
     reopened = CacheFileSys(tmp_path)
-    assert {entry.url: entry.final_url for entry in reopened.entries()} == {"https://example.com/moved": final, link: paper}
-    # Evaluating the final URL uses the stored page without capturing it again
-    assert load(reopened, final, browser).text == "Live page"
-    assert browser.urls == ["https://example.com/moved"]
+    assert {entry.url: (entry.type, entry.final_url) for entry in reopened.entries()} == {
+        ARTICLE: ("web", final), PAPER: ("pdf", PAPER + ".pdf")}
+    assert load(reopened, final, page).text == "Live page"  # the stored page, not captured again
+    assert page.urls == [ARTICLE]
 
 
-def test_concurrent_checks_of_a_page_capture_it_once(tmp_path, monkeypatch):
-    browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200))
+def test_concurrent_checks_of_a_page_capture_it_once(tmp_path):
+    browser = StubBrowser(LIVE)
     loader = page_loader(CacheFileSys(tmp_path), browser)
 
     async def main():
-        return await asyncio.gather(*(loader.load(site.url("/article")) for _ in range(3)))
+        return await asyncio.gather(*(loader.load(ARTICLE) for _ in range(3)))
 
-    with LocalSite(PAGES) as site:
-        first, second, third = asyncio.run(main())
+    first, second, third = asyncio.run(main())
     assert first is second is third
-    assert len(browser.urls) == 1
+    assert browser.urls == [ARTICLE]
 
 
 # ------------------------------------------------------------------ evaluation: what the judge sees of a page
@@ -213,6 +176,14 @@ def test_text_is_cut_off_after_a_number_of_bytes(text, cut):
     assert truncate(text, 12) == cut
 
 
+def test_the_pages_of_a_pdf_are_read_in_order_with_images_of_the_first_ones(monkeypatch):
+    monkeypatch.setattr(pdf, "MAX_IMAGE_PAGES", 2)
+    monkeypatch.setattr(pdf, "MAX_PAGES", 3)
+    pages = list(pdf.pdf_pages(pdf_bytes("First", "Second", "Third", "Fourth"), width=500))
+    assert [text.strip() for text, _ in pages] == ["First", "Second", "Third"]
+    assert [image and image.width for _, image in pages] == [500, 500, None]
+
+
 def test_the_judge_sees_the_text_and_an_image_of_every_page_of_a_pdf(tmp_path):
     cache = CacheFileSys(tmp_path)
     cache.put_pdf("https://example.com/a.pdf", pdf_bytes("First page", "Second page"))
@@ -222,7 +193,7 @@ def test_the_judge_sees_the_text_and_an_image_of_every_page_of_a_pdf(tmp_path):
 
 
 def test_a_long_pdf_is_cut_off(tmp_path, monkeypatch):
-    monkeypatch.setattr(tool_pdf, "MAX_IMAGE_PAGES", 2)
+    monkeypatch.setattr(pdf, "MAX_IMAGE_PAGES", 2)
     cache = CacheFileSys(tmp_path)
     cache.put_pdf("https://example.com/a.pdf", pdf_bytes(*(f"Page {number} of the report" for number in range(9))))
     page = load(cache, "https://example.com/a.pdf", config=EvaluatorConfig(max_text_bytes=90))
@@ -239,46 +210,41 @@ def test_a_pdf_that_cannot_be_read_is_an_unavailable_page(tmp_path, data):
 
 # ------------------------------------------------------------------ crawler
 
-def capture(cache: CacheFileSys, browser: StubBrowser, url: str):
-    return asyncio.run(capture_page([url], cache, browser, LOGGER))
+class ScriptedBrowser:
+    """Fails for each URL with its ``failures`` in turn, then captures it."""
+
+    def __init__(self, failures: dict[str, list[Capture]]):
+        self.failures = failures
+        self.urls: list[str] = []
+
+    async def capture(self, url, logger):
+        self.urls.append(url)
+        return self.failures[url].pop(0) if self.failures.get(url) else LIVE
 
 
-def test_pdfs_are_downloaded_and_pages_that_only_look_like_one_are_loaded_in_the_browser(tmp_path):
-    cache = CacheFileSys(tmp_path)
-    browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Log in to read this paper"))
-    with LocalSite(PAGES) as site:
-        paper, landing = site.url("/paper"), site.url("/landing.pdf")
-        assert (capture(cache, browser, paper).type, capture(cache, browser, landing).type) == ("pdf", "web")
-    assert browser.urls == [landing]
+def test_a_crawl_tries_each_page_that_failed_once_more(tmp_path):
+    refusal, no_answer = Capture(error="blocked: HTTP 403", blocked=True, status=403), Capture(error="no response")
+    slow, moody, closed, other = (f"https://example.com/{name}" for name in ("slow", "moody", "closed", "other"))
+    browser = ScriptedBrowser({slow: [no_answer], moody: [refusal], closed: [refusal] * 9})
+    answer_dir = tmp_path / "answers" / "agent" / "task"
+    answer_dir.mkdir(parents=True)
+    (answer_dir / "answer_1.md").write_text("\n".join([slow, moody, closed, other]))
+    [report] = asyncio.run(cache_answers(
+        "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache",
+        browser=browser, logger=LOGGER, show_progress=False))
+
+    assert browser.urls == [slow, moody, closed, other, slow, moody, closed]
+    assert (report.urls, dict(report.outcomes)) == (4, {"stored": 3, "blocked": 1})
+    refused = CacheFileSys(tmp_path / "cache" / "agent" / "task").lookup(closed)
+    assert (refused.reason, refused.attempts) == ("blocked: HTTP 403", 2)
 
 
-def test_crawler_retries_failures_of_the_run_once_but_not_refusals(tmp_path):
-    calls: dict[str, int] = {}
-
-    class ScriptedBrowser:
-        """Fails "/article" once, always refuses "/forbidden", and captures everything else."""
-
-        async def capture(self, url, logger):
-            calls[url] = calls.get(url, 0) + 1
-            if url.endswith("/forbidden"):
-                return Capture(error="blocked: HTTP 403", blocked=True, status=403)
-            if url.endswith("/article") and calls[url] == 1:
-                return Capture(error="navigation failed: no response within 30s")
-            return Capture(screenshot_b64=png_b64(), text=f"Page at {url}")
-
-    with LocalSite(PAGES) as site:
-        urls = [site.url(path) for path in ("/article", "/forbidden", "/other")]
-        answer_dir = tmp_path / "answers" / "agent" / "task"
-        answer_dir.mkdir(parents=True)
-        (answer_dir / "answer_1.md").write_text("\n".join(urls))
-        [report] = asyncio.run(cache_answers(
-            "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache",
-            browser=ScriptedBrowser(), logger=LOGGER, show_progress=False))
-
-    refused = CacheFileSys(tmp_path / "cache" / "agent" / "task").lookup(urls[1])
-    assert (refused.reason, refused.attempts) == ("blocked: HTTP 403", 1)
-    assert calls == {urls[0]: 2, urls[1]: 1, urls[2]: 1}
-    assert (report.urls, dict(report.outcomes)) == (3, {"stored": 2, "blocked": 1})
+def test_what_arxiv_refuses_is_captured_from_its_site_for_programs(tmp_path):
+    paper = "https://arxiv.org/pdf/2506.21506"
+    browser = ScriptedBrowser({paper: [Capture(error="blocked: HTTP 403", blocked=True)]})
+    entry = asyncio.run(capture_page([paper], CacheFileSys(tmp_path), browser, LOGGER))
+    assert (entry.url, entry.type) == (paper, "web")
+    assert browser.urls == [paper, "https://export.arxiv.org/pdf/2506.21506"]
 
 
 # ------------------------------------------------------------------ evaluation and crawler
@@ -299,10 +265,7 @@ def test_cache_writes_run_outside_the_event_loop(tmp_path, monkeypatch):
 
     monkeypatch.setattr(CacheFileSys, "_exclusive", recording)
     cache = CacheFileSys(tmp_path)
-    failing = StubBrowser(Capture(error="HTTP 503", status=503))
-    capturing = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200))
-    with LocalSite(PAGES) as site:
-        load(cache, site.url("/article"), failing)
-        load(cache, site.url("/landing.pdf"), capturing)
-        load(cache, site.url("/paper"), capturing)
+    load(cache, "https://example.com/unavailable", StubBrowser(Capture(error="HTTP 503", status=503)))
+    load(cache, ARTICLE, StubBrowser(LIVE))
+    load(cache, PAPER, StubBrowser(Capture(pdf=pdf_bytes("A paper"))))
     assert on_event_loop == [False] * 3

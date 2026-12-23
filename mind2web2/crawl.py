@@ -16,7 +16,6 @@ from typing import Dict, List, Optional, Sequence
 
 from tqdm import tqdm
 
-from .api_tools.tool_pdf import download_pdf, is_pdf
 from .submission import list_answer_files
 from .utils.cache_filesys import CacheFileSys, Entry
 from .utils.page_info_retrieval import BatchBrowserManager
@@ -55,17 +54,18 @@ async def capture_page(urls: Sequence[str], cache: CacheFileSys, browser: BatchB
     """Capture a page and store it, or the reason why that failed; returns its cache entry.
 
     ``urls`` are spellings of the page's URL, tried in order until one can be
-    captured.  A PDF is downloaded, and anything else is loaded in ``browser``.
-    The page counts as refused by the site only if every spelling was.
+    captured.  The page counts as refused by the site only if every spelling was.
     """
     failures = []
     for url in urls:
-        logger.info(f"Capturing {url}")
-        if await is_pdf(url) and (downloaded := await download_pdf(url)) is not None:
-            return await asyncio.to_thread(cache.put_pdf, url, *downloaded)
         capture = await browser.capture(url, logger)
+        if not capture.ok and "://arxiv.org/" in url:  # arXiv serves programs from a site of their own
+            capture = await browser.capture(url.replace("://arxiv.org/", "://export.arxiv.org/"), logger)
+        if capture.pdf is not None:
+            return await asyncio.to_thread(cache.put_pdf, url, capture.pdf, capture.final_url)
         if capture.ok:
-            return await asyncio.to_thread(cache.put_web, url, capture.text, capture.screenshot_b64, capture.final_url)
+            return await asyncio.to_thread(cache.put_web, url, capture.text, *capture.screenshot,
+                                           final_url=capture.final_url)
         logger.warning(f"Could not capture {url}: {capture.error}")
         failures.append(capture)
     reason = "; ".join([failures[0].error, *(f"{url}: {failure.error}" for url, failure in zip(urls[1:], failures[1:]))])
@@ -93,20 +93,14 @@ async def cache_answers(
         logger: Logger,
         retry_failed: bool = False,
         show_progress: bool = True,
-        max_concurrent_urls: int = 16,
 ) -> List[TaskCrawl]:
     """Capture the pages that ``agent``'s answers to ``task_ids`` cite, all through ``browser``.
 
     The pages listed as pending in a task's cache are captured too, and with
     ``retry_failed`` those whose capture failed before, also if no answer cites
     them in a form that is found: evaluation records failures for the pages it
-    captures itself.
-
-    ``max_concurrent_urls`` pages are processed at once.  This bounds the PDF
-    checks and downloads, while the browser limits the pages it has open, so it
-    should exceed that limit to keep the browser busy.  At the end, the pages
-    whose capture failed in this crawl for another reason than a refusal are
-    tried once more, since such failures are often transient.
+    captures itself.  At the end, the pages whose capture failed in this crawl
+    are tried once more, since many failures and some refusals are transient.
     """
     reports = {task_id: TaskCrawl(task_id) for task_id in task_ids}
     jobs = []
@@ -127,7 +121,6 @@ async def cache_answers(
         jobs += [(report, cache, urls) for urls in pages + others]
 
     outcomes: Dict[int, str] = {}  # by index in jobs
-    slots = asyncio.Semaphore(max_concurrent_urls)
 
     async def crawl(cache: CacheFileSys, urls: List[str], retry: bool) -> str:
         entry = cache.lookup(urls[0])
@@ -142,20 +135,19 @@ async def cache_answers(
         with tqdm(total=len(numbers), desc=description, unit="url", ncols=80, disable=not show_progress) as bar:
             async def crawl_one(number: int) -> None:
                 _, cache, urls = jobs[number]
-                async with slots:
-                    try:
-                        outcomes[number] = await crawl(cache, urls, retry)
-                    except Exception:
-                        logger.error(f"Error crawling {urls[0]}", exc_info=True)
-                        outcomes[number] = "error"
+                try:
+                    outcomes[number] = await crawl(cache, urls, retry)
+                except Exception:
+                    logger.error(f"Error crawling {urls[0]}", exc_info=True)
+                    outcomes[number] = "error"
                 bar.update(1)
 
             await asyncio.gather(*map(crawl_one, numbers))
 
     await crawl_all(range(len(jobs)), retry_failed, "Crawling")
-    if transient := [number for number, outcome in outcomes.items() if outcome == "failed"]:
-        logger.info(f"Trying {len(transient)} pages again whose capture failed")
-        await crawl_all(transient, True, "Retrying")
+    if failed := [number for number, outcome in outcomes.items() if outcome in ("failed", "blocked")]:
+        logger.info(f"Trying {len(failed)} pages again whose capture failed")
+        await crawl_all(failed, True, "Retrying")
     for number, outcome in outcomes.items():
         jobs[number][0].outcomes[outcome] += 1
     return list(reports.values())

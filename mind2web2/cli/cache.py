@@ -8,16 +8,16 @@ spellings of its URL are tried.  Pages that are already cached are skipped, and
 so are pages whose capture failed before, unless ``--retry-failed``.  Pages
 that a person added or reset in the Cache Manager (``cache_manager_web/``) are
 captured too.  Selected tasks without ``answer_<k>.md`` files are skipped.  All
-tasks share one browser with at most ``--max-pages`` pages open, and at most
-twice that many pages (and at least 8) are processed at once.  A cited URL that
-the crawl did not find is captured by ``mind2web2 evaluate`` when a check needs
-it.
+tasks share one browser with at most ``--max-pages`` pages open.  A cited URL
+that the crawl did not find is captured by ``mind2web2 evaluate`` when a check
+needs it.
 
 The command prints one line per task with the number of its pages and how many
 of them ended in each outcome.  The Cache Manager lists the failed ones for
 review.  Exits with status 1 when no selected task has answers, the task list
-cannot be read, a task's answers or cache cannot be read, or a URL raised an
-unexpected error; and 0 otherwise, including when captures failed.
+cannot be read, the browser cannot be started, a task's answers or cache cannot
+be read, or a URL raised an unexpected error; and 0 otherwise, including when
+captures failed.
 """
 from __future__ import annotations
 
@@ -26,11 +26,15 @@ import asyncio
 import logging
 import sys
 
+from patchright.async_api import Error as PlaywrightError
+
 from . import _common
 from ..crawl import OUTCOMES, TaskCrawl, cache_answers
 from ..submission import list_answer_files
 from ..utils.logging_setup import close_run_logging, configure_run_logging
 from ..utils.page_info_retrieval import BatchBrowserManager
+
+INSTALL_BROWSER = "uv run patchright install --no-shell chromium"
 
 
 def register(subparsers) -> None:
@@ -53,8 +57,7 @@ def register(subparsers) -> None:
                         help="Capture attempts per page when an attempt raises or times out (default: %(default)s).")
     parser.add_argument("--retry-failed", action="store_true",
                         help="Crawl URLs whose capture failed in an earlier crawl again.")
-    parser.add_argument("--headless", action="store_true",
-                        help="Run the browser without a window. Some sites refuse headless browsers more often.")
+    parser.add_argument("--headed", action="store_true", help="Show the browser's window.")
     parser.set_defaults(run=run)
 
 
@@ -78,6 +81,9 @@ def run(args: argparse.Namespace) -> int:
         if len(task_ids) < len(tasks):
             print(f"Skipping {len(tasks) - len(task_ids)} tasks that have no answer_<k>.md files.")
         reports = asyncio.run(_crawl(args, task_ids, logging.getLogger("mind2web2.crawl")))
+    except PlaywrightError as exc:
+        print(f"The browser cannot be started. If it is not installed, run: {INSTALL_BROWSER}\n\n{exc}", file=sys.stderr)
+        return 1
     finally:
         close_run_logging()
 
@@ -90,15 +96,10 @@ def run(args: argparse.Namespace) -> int:
 
 
 async def _crawl(args: argparse.Namespace, task_ids, logger) -> list[TaskCrawl]:
-    browser = BatchBrowserManager(headless=args.headless, max_concurrent_pages=args.max_pages,
-                                  max_retries=args.attempts, page_timeout=args.page_timeout)
-    try:
-        return await cache_answers(
-            args.agent, task_ids, answers_root=args.answers_dir, cache_root=args.cache_dir, browser=browser,
-            logger=logger, retry_failed=args.retry_failed, max_concurrent_urls=max(8, 2 * args.max_pages),
-        )
-    finally:
-        await browser.stop()
+    async with BatchBrowserManager(headless=not args.headed, max_concurrent_pages=args.max_pages,
+                                   max_retries=args.attempts, page_timeout=args.page_timeout) as browser:
+        return await cache_answers(args.agent, task_ids, answers_root=args.answers_dir, cache_root=args.cache_dir,
+                                   browser=browser, logger=logger, retry_failed=args.retry_failed)
 
 
 def _format_reports(reports: list[TaskCrawl]) -> str:

@@ -23,12 +23,12 @@ from typing import AsyncIterator, Dict, Iterator, List, Optional
 
 from PIL import Image
 
-from .api_tools.tool_pdf import MAX_IMAGE_PAGES, pdf_pages
 from .config import EvaluatorConfig
 from .crawl import capture_page
 from .llm_client.judge import JudgeError, JudgeUsage
 from .utils.cache_filesys import CacheFileSys, Entry
 from .utils.page_info_retrieval import BatchBrowserManager
+from .utils.pdf import MAX_IMAGE_PAGES, pdf_pages
 from .utils.url_tools import page_key, web_url
 
 TRUNCATION_MARKER = "\n… [CONTENT TRUNCATED]"
@@ -235,7 +235,7 @@ _shared_browser: ContextVar[Optional[BatchBrowserManager]] = ContextVar("mind2we
 
 def _new_browser(max_concurrent_pages: int = 5) -> BatchBrowserManager:
     """A browser that is launched when the first page has to be captured."""
-    return BatchBrowserManager(headless=False, max_concurrent_pages=max_concurrent_pages, max_retries=1)
+    return BatchBrowserManager(max_concurrent_pages=max_concurrent_pages, max_retries=1)
 
 
 @contextmanager

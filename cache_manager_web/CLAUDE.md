@@ -29,7 +29,7 @@ extension/
 - **Only `Folder.needs_capture()` decides what a batch captures**, both when the batch starts and when it gets to a page.
 - **A capture that cannot be right stays a definite issue**: one without text, or with a screenshot of only the visible part. The response and the `capture_complete` event then have a `warning`.
 - **Other web pages must not reach the API.** Captured pages run in the same browser. `LocalRequestGuard` checks `Host` and `Origin`; do not add CORS headers. Answers are written by the agents under review: they are sanitized with DOMPurify, and other text is escaped with `esc()`. Never open a URL that is not http(s).
-- **The extension captures as the crawler does** (`captureFullPage()`, compare `page_info_retrieval.py`): the same width, scrolling, and screenshot of the whole page. It sends the HTML, which the server converts with the crawler's `html_to_markdown()`.
+- **The extension captures as the crawler does** (`captureFullPage()`, compare `page_info_retrieval.py`): the same width, scrolling, and screenshot of the whole page. The functions that it runs in the page, `SCROLL_TO` and `PAGE_HTML`, are the crawler's; a test compares them. It sends the HTML, which the server converts with the crawler's `html_to_markdown()`.
 
 ## Development
 

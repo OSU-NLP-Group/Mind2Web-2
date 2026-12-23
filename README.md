@@ -82,8 +82,8 @@ uv sync
 # Activate the virtual environment
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
-# Install browsers for Playwright (we use patchright for better stealth browsing)
-patchright install
+# Install the browser that captures cited webpages (on Linux, add --with-deps for its system libraries)
+patchright install --no-shell chromium
 ```
 
 #### Option 2: Using conda + pip
@@ -96,8 +96,8 @@ conda activate mind2web2
 # Install the package in development mode
 pip install -e .
 
-# Install browsers for Playwright
-patchright install
+# Install the browser that captures cited webpages (on Linux, add --with-deps for its system libraries)
+patchright install --no-shell chromium
 ```
 
 ### 1. Prepare Your Data
@@ -200,7 +200,7 @@ The main options; run `uv run mind2web2 evaluate --help` for all options and the
 - `--llm-provider`: `openai` or `azure_openai`; `--judge-base-url` sends the `openai` provider's requests to an OpenAI-compatible endpoint (default: `$OPENAI_BASE_URL`, else the OpenAI API)
 - `--num-runs`: runs per task in the metrics printed at the end (default: the highest run index found; the leaderboard uses 3). Every answer is evaluated regardless.
 - `--max-answers`, `--max-llm-requests`, `--max-pages`: answers evaluated, judge requests in flight, and pages captured live at once
-- `--headless`: capture live pages in a browser without a window
+- `--headed`: show the window of the browser that captures pages the cache lacks
 - `--answers-dir`, `--cache-dir`, `--results-dir`, `--eval-scripts-dir`: where answers, the cache, results, and eval-script versions are (default: `answers/`, `cache/`, `eval_results/`, `eval_scripts/`)
 - `--overwrite`: evaluate answers again even if they have a result. Without it, an answer's latest result is reused when it scored the same answer file with the same judge configuration, the same eval script, the same evaluator settings (such as the size limits of the screenshots sent to the judge), the same scoring version (a number the framework raises when a change to its prompts, page handling, or score aggregation can change scores), and the same `MIND2WEB2_EVAL_DATE` (the date, as `YYYY-MM-DD`, that eval scripts whose rubric depends on today's date take as today; unset, they use the current date, and a result made without it on an earlier day is reused, so set it when one run's answers are evaluated over several days), and when no page that the evaluation used has been captured again since; otherwise the answer is evaluated again. The judge is identified only by its model name, so pass `--overwrite` when a new endpoint (`--llm-provider`, `--judge-base-url`) serves another model under the same name. Before an answer is evaluated, its earlier results move to `results/superseded/`.
 

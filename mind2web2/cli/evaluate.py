@@ -106,8 +106,8 @@ def register(subparsers) -> None:
                          help="Pages captured live at once, across the run (default: %(default)s).")
     runtime.add_argument("--max-llm-requests", type=_common.positive_int, default=DEFAULT_MAX_CONCURRENT_REQUESTS,
                          help="Judge requests in flight at once (default: %(default)s).")
-    runtime.add_argument("--headless", action="store_true",
-                         help="Capture live pages in a browser without a window.")
+    runtime.add_argument("--headed", action="store_true",
+                         help="Show the window of the browser that captures pages the cache lacks.")
     runtime.add_argument("--overwrite", action="store_true",
                          help="Evaluate answers again even if their latest result scored the same answer "
                               "file with the same judge, eval script, evaluator settings, scoring version, "
@@ -200,7 +200,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 async def _evaluate(args: argparse.Namespace, client: LLMClient, scripts: dict[str, Path]):
-    browser = BatchBrowserManager(headless=args.headless, max_concurrent_pages=args.max_pages, max_retries=1)
+    browser = BatchBrowserManager(headless=not args.headed, max_concurrent_pages=args.max_pages, max_retries=1)
     try:
         with shared_browser(browser):
             return await evaluate_tasks(

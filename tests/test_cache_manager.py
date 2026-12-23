@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from fastapi.testclient import TestClient
 
 from cache_manager_web.backend.app import ANY_ADDRESS, LOOPBACK_HOSTS, create_app
@@ -54,7 +56,7 @@ class Client(TestClient):
     def capture(self, url: str, text: str = "Captured in the browser", **options):
         return self.post("/api/capture", headers=EXTENSION, json={
             "task_id": "task", "url": url, "html": f"<html><body><p>{text}</p></body></html>",
-            "screenshot_base64": base64.b64encode(png()).decode(), **options})
+            "screenshot": [base64.b64encode(png()).decode()] * 2, **options})
 
     def upload(self, kind: str, url: str, data: bytes, **options):
         return self.post(f"/api/upload-{kind}/task", params={"url": url, **options}, files={"file": ("f", data)})
@@ -192,11 +194,12 @@ def test_a_capture_is_stored_as_the_crawler_stores_a_page(cache, client):
     assert client.capture(A + "/", html=html, actual_url=B).json() == {"ok": True, "url": A}
     page = cache.lookup(A)
     assert cache.text(page) == html_to_markdown(html) == "# Title\n\nSome bold text.\n"
-    assert cache.screenshot(page).startswith(b"\xff\xd8")  # a JPEG; the extension sends PNG
+    with Image.open(io.BytesIO(cache.screenshot(page))) as screenshot:
+        assert (screenshot.format, screenshot.size) == ("JPEG", (40, 60))  # of two parts of 40 x 30
     assert (page.review, page.final_url, cache.lookup(B)) == ("fixed", B, page)
     assert client.events == [{"type": "capture_complete", "task_id": "task", "url": A}]
     assert client.capture(C).status_code == 404  # deleted since it was selected
-    assert client.capture(A, screenshot_base64="?").status_code == 400
+    assert client.capture(A, screenshot=["?"]).status_code == client.capture(A, screenshot=[]).status_code == 422
 
 
 def test_an_incomplete_capture_stays_a_definite_issue(cache, client):
@@ -221,7 +224,7 @@ def test_the_extension_captures_the_page_that_is_selected(cache, client):
     assert target() == {"active": True, "task_id": "task", "url": A}
 
 
-def test_files_can_be_uploaded_for_a_page(cache, client):
+def test_a_pdf_can_be_uploaded_for_a_page(cache, client):
     cache.record_failure(A, "HTTP 503")
     client.open()
     assert client.upload("pdf", A, b"<html>Log in to read this paper</html>").status_code == 422
@@ -230,6 +233,10 @@ def test_files_can_be_uploaded_for_a_page(cache, client):
     assert client.states() == {A: ("pdf", "", "fixed")}
     assert cache.lookup("https://cdn.example.org/a.pdf").url == A
 
+
+def test_a_page_saved_as_mhtml_can_be_uploaded(cache, client, chromium):
+    cache.record_failure(A, "HTTP 503")
+    client.open()
     mhtml = (b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n--b\r\n"
              b"Content-Type: text/html\r\n\r\n<html><body><p>Saved page</p></body></html>\r\n--b--\r\n")
     assert client.upload("mhtml", A, b"not a saved page").status_code == 422
