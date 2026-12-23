@@ -175,11 +175,10 @@ class Thumbnails:
     ID and height of an SVG symbol that :meth:`defs_html` defines; every use of
     a thumbnail refers to that one symbol, so a page cited by many answers is
     embedded once.  It returns ``None`` for a URL without a cached screenshot
-    (including PDFs), for a task without a cache directory (none is created),
-    for an image that cannot be read, and, once the thumbnails so far reach
-    :data:`THUMBNAIL_BUDGET_BYTES`, for every cached page not already
-    embedded; that sets :attr:`over_budget`, and :meth:`dropped` tells such a
-    page apart from one without a screenshot.
+    (including PDFs), for an image that cannot be read, and, once the thumbnails
+    so far reach :data:`THUMBNAIL_BUDGET_BYTES`, for every cached page not
+    already embedded; that sets :attr:`over_budget`, and :meth:`dropped` tells
+    such a page apart from one without a screenshot.
     """
 
     def __init__(self, agent_cache: Path, budget: int = THUMBNAIL_BUDGET_BYTES):
@@ -206,14 +205,11 @@ class Thumbnails:
     def _cache(self, task_id: str):
         if task_id not in self._caches:
             from .utils.cache_filesys import CacheFileSys  # imported here: the report needs no cache otherwise
-            task_dir = self.agent_cache / task_id
-            cache = None
-            if task_dir.is_dir():
-                try:
-                    cache = CacheFileSys(str(task_dir))
-                except Exception as exc:  # an unreadable cache only costs the thumbnails
-                    logger.warning("No thumbnails for task %s: %s", task_id, exc)
-            self._caches[task_id] = cache
+            try:
+                self._caches[task_id] = CacheFileSys(self.agent_cache / task_id)
+            except Exception as exc:  # an unreadable cache only costs the thumbnails
+                logger.warning("No thumbnails for task %s: %s", task_id, exc)
+                self._caches[task_id] = None
         return self._caches[task_id]
 
     def defs_html(self) -> str:
@@ -228,16 +224,14 @@ class Thumbnails:
         if cache is None:
             return None
         try:
-            if cache.has(url) != "web":
+            entry = cache.lookup(url)
+            if entry is None or entry.type != "web":
                 return None
             if self.over_budget:
                 self._dropped.add((task_id, url))
                 return None
-            _, screenshot = cache.get_web(url, get_screenshot=True)
-            if not screenshot:
-                return None
             from PIL import Image
-            with Image.open(io.BytesIO(screenshot)) as image:
+            with Image.open(io.BytesIO(cache.screenshot(entry))) as image:
                 image = image.convert("RGB")
                 height = round(image.height * THUMBNAIL_WIDTH / image.width)
                 image = image.resize((THUMBNAIL_WIDTH, max(height, 1)), Image.LANCZOS)

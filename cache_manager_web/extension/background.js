@@ -78,14 +78,16 @@ function setBatchStatus(status, current = null) {
  */
 function detectCaptcha() {
     const title = document.title.toLowerCase();
-    const text = (document.body?.innerText || '').substring(0, 3000).toLowerCase();
+    const text = (document.body?.innerText || '').toLowerCase();
+    // As for the crawler, a page with this much text is content; many such pages embed an invisible reCAPTCHA
+    if (text.length >= 3000) return null;
 
     // Cloudflare challenge page
     if (title.includes('just a moment') || title.includes('attention required'))
         return 'cloudflare';
     if (document.querySelector('#challenge-form, .cf-challenge-running, #cf-challenge-running'))
         return 'cloudflare';
-    if (text.includes('checking your browser') || text.includes('verify you are human'))
+    if (/(checking|verifying) your browser|verify you are human/.test(text))
         return 'cloudflare';
 
     // Cloudflare Turnstile widget
@@ -251,7 +253,8 @@ async function capturePage(tab, opts = {}) {
             return { success: false, moved: true, error: 'The batch moved on' };
         }
         if (!captureRes.ok) {
-            throw new Error(`Backend returned ${captureRes.status}`);
+            const { detail } = await captureRes.json().catch(() => ({}));
+            throw new Error(detail || `The Cache Manager answered with status ${captureRes.status}`);
         }
 
         // In batch mode, don't close tab or switch — batch logic handles advancement

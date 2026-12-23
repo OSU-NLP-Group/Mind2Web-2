@@ -8,13 +8,13 @@ Pages come from ``<cache-dir>/<agent>/<task_id>/``, which ``mind2web2 cache``
 fills; a page missing from the cache is captured live and stored.  All live
 captures of a run share one browser with at most ``--max-pages`` pages open.
 
-An answer is not evaluated again when its latest result scored the same
-answer file with the same judge configuration, the same eval script, the
-same evaluator settings, the same scoring version
-(:data:`mind2web2.results.SCORING_VERSION`), and the same
-``MIND2WEB2_EVAL_DATE`` (:data:`mind2web2.results.EVAL_DATE_VARIABLE`), unless
-``--overwrite``; changes to the cached pages are not detected.  Before an answer is evaluated again, its earlier results
-move to ``results/superseded/``.  Selected tasks without answers are skipped.
+An answer is not evaluated again, unless ``--overwrite``, when its latest
+result scored the same answer file with the same judge configuration, the same
+eval script, the same evaluator settings, the same scoring version
+(:data:`mind2web2.results.SCORING_VERSION`), the same ``MIND2WEB2_EVAL_DATE``
+(:data:`mind2web2.results.EVAL_DATE_VARIABLE`), and the same captures of the
+pages it used.  Before an answer is evaluated again, its earlier results move to
+``results/superseded/``.  Selected tasks without answers are skipped.
 
 Without ``--task-list`` or ``--task``, the tasks are those the agent has
 answers for (task directories with ``answer_<k>.md`` files) and the

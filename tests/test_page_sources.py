@@ -19,7 +19,7 @@ from judging import LOGGER, ScriptedJudge, on_judge, page_cache, page_loader, pn
 from local_site import LocalSite, Route
 from mind2web2.api_tools import tool_pdf
 from mind2web2.config import EvaluatorConfig
-from mind2web2.crawl import cache_answers, crawl_one_page
+from mind2web2.crawl import cache_answers, capture_page
 from mind2web2.eval_toolkit import Extractor, empty_extraction
 from mind2web2.pages import TRUNCATION_MARKER, Page, split_screenshot, truncate
 from mind2web2.utils.cache_filesys import CacheFileSys
@@ -71,7 +71,7 @@ REDIRECTING_PAGES = PAGES | {"/paper-link.pdf": Route(302, headers={"Location": 
 # ------------------------------------------------------------------ evaluation: where a page comes from
 
 def test_evaluation_does_not_capture_a_url_whose_capture_failed(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     cache.record_failure("https://example.com/blocked", "blocked: HTTP 403", blocked=True)
     browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="must not be used"))
     assert load(cache, "https://example.com/blocked/", browser) is None
@@ -89,7 +89,7 @@ class Links(BaseModel):
 
 
 def test_extracting_from_an_unavailable_page_gives_empty_values(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     cache.record_failure("https://example.com/laureates", "HTTP 503")
     judge = ScriptedJudge(AssertionError("the judge must not be called"))
     extractor = on_judge(Extractor, judge, cache, browser=StubBrowser(Capture(error="unused")))
@@ -99,18 +99,18 @@ def test_extracting_from_an_unavailable_page_gives_empty_values(tmp_path):
 
 
 def test_evaluation_records_a_failed_live_capture_and_does_not_retry_it(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     browser = StubBrowser(Capture(error="navigation failed: net::ERR_CONNECTION_REFUSED"))
     with LocalSite(PAGES) as site:
         url = site.url("/article")
         assert load(cache, url, browser) is None
         assert load(cache, url, browser) is None
     assert browser.urls == [url]
-    assert CacheFileSys(str(tmp_path)).failure(url)["reason"] == "navigation failed: net::ERR_CONNECTION_REFUSED"
+    assert CacheFileSys(tmp_path).lookup(url).reason == "navigation failed: net::ERR_CONNECTION_REFUSED"
 
 
 def test_evaluation_stores_live_captures_and_pdf_downloads(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200))
     with LocalSite(PAGES) as site:
         urls = {path: site.url(path) for path in PAGES}
@@ -118,14 +118,14 @@ def test_evaluation_stores_live_captures_and_pdf_downloads(tmp_path):
 
     assert article.text == "Live page" and images(article)[0].format == "JPEG"
     assert "Findings of the paper" in paper.text
-    reopened = CacheFileSys(str(tmp_path))
-    assert {path: reopened.has(url) for path, url in urls.items()} == {
+    reopened = CacheFileSys(tmp_path)
+    assert {path: reopened.lookup(url).type for path, url in urls.items()} == {
         "/article": "web", "/paper": "pdf", "/landing.pdf": "web"}
     assert browser.urls == [urls["/article"], urls["/landing.pdf"]]  # the fake PDF was loaded in the browser
 
 
 def test_evaluation_stores_a_redirected_page_once_and_records_its_final_url(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     final = "https://example.org/landed"
     browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200, final_url=final))
     with LocalSite(REDIRECTING_PAGES) as site:
@@ -133,9 +133,8 @@ def test_evaluation_stores_a_redirected_page_once_and_records_its_final_url(tmp_
         load(cache, "https://example.com/moved", browser)
         assert "Findings of the paper" in load(cache, link, browser).text
 
-    reopened = CacheFileSys(str(tmp_path))
-    assert reopened.get_all_urls() == ["https://example.com/moved", link]
-    assert reopened.redirects() == {final: "https://example.com/moved", paper: link}
+    reopened = CacheFileSys(tmp_path)
+    assert {entry.url: entry.final_url for entry in reopened.entries()} == {"https://example.com/moved": final, link: paper}
     # Evaluating the final URL uses the stored page without capturing it again
     assert load(reopened, final, browser).text == "Live page"
     assert browser.urls == ["https://example.com/moved"]
@@ -143,7 +142,7 @@ def test_evaluation_stores_a_redirected_page_once_and_records_its_final_url(tmp_
 
 def test_concurrent_checks_of_a_page_capture_it_once(tmp_path, monkeypatch):
     browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200))
-    loader = page_loader(CacheFileSys(str(tmp_path)), browser)
+    loader = page_loader(CacheFileSys(tmp_path), browser)
 
     async def main():
         return await asyncio.gather(*(loader.load(site.url("/article")) for _ in range(3)))
@@ -167,7 +166,7 @@ def striped_png(width: int, height: int) -> bytes:
 
 
 def test_a_long_screenshot_is_split_into_overlapping_parts_of_at_most_1100_by_2000_pixels(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     sizes = {"tiny": (1000, 1500), "short": (1000, 3000), "wide": (1400, 9000), "long": (1000, 12000)}
     for name, size in sizes.items():
         cache.put_web(f"https://example.com/{name}", "text", striped_png(*size))
@@ -215,7 +214,7 @@ def test_text_is_cut_off_after_a_number_of_bytes(text, cut):
 
 
 def test_the_judge_sees_the_text_and_an_image_of_every_page_of_a_pdf(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     cache.put_pdf("https://example.com/a.pdf", pdf_bytes("First page", "Second page"))
     page = load(cache, "https://example.com/a.pdf")
     assert page.text.index("First page") < page.text.index("Second page")
@@ -224,7 +223,7 @@ def test_the_judge_sees_the_text_and_an_image_of_every_page_of_a_pdf(tmp_path):
 
 def test_a_long_pdf_is_cut_off(tmp_path, monkeypatch):
     monkeypatch.setattr(tool_pdf, "MAX_IMAGE_PAGES", 2)
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     cache.put_pdf("https://example.com/a.pdf", pdf_bytes(*(f"Page {number} of the report" for number in range(9))))
     page = load(cache, "https://example.com/a.pdf", config=EvaluatorConfig(max_text_bytes=90))
     assert page.text.startswith("Page 0") and page.text.endswith(TRUNCATION_MARKER)
@@ -233,43 +232,23 @@ def test_a_long_pdf_is_cut_off(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("data", [b"%PDF-1.4 truncated", b"<html>not a PDF</html>"])
 def test_a_pdf_that_cannot_be_read_is_an_unavailable_page(tmp_path, data):
-    cache = CacheFileSys(str(tmp_path))
+    cache = CacheFileSys(tmp_path)
     cache.put_pdf("https://example.com/a.pdf", data)
     assert load(cache, "https://example.com/a.pdf") is None
 
 
 # ------------------------------------------------------------------ crawler
 
-def crawl(cache: CacheFileSys, browser: StubBrowser, url: str, retry_failed: bool = False) -> str:
-    return asyncio.run(crawl_one_page(url, cache, browser, LOGGER, retry_failed=retry_failed))
+def capture(cache: CacheFileSys, browser: StubBrowser, url: str):
+    return asyncio.run(capture_page([url], cache, browser, LOGGER))
 
 
-def test_crawler_records_failures_and_retries_them_only_when_asked(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
-    with LocalSite(PAGES) as site:
-        url = site.url("/article")
-        assert crawl(cache, StubBrowser(Capture(error="blocked: HTTP 403", blocked=True, status=403)), url) == "blocked"
-        record = cache.failure(url)
-        assert (record["reason"], record["blocked"]) == ("blocked: HTTP 403", True)
-
-        browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Captured on retry"))
-        assert crawl(cache, browser, url) == "skipped"
-        assert browser.urls == [] and cache.has(url) is None
-        assert crawl(cache, browser, url, retry_failed=True) == "stored"
-        assert crawl(cache, browser, url) == "cached"
-    assert browser.urls == [url]
-    assert cache.get_web(url, get_screenshot=False)[0] == "Captured on retry"
-    assert cache.failure(url) is None
-
-
-def test_crawler_downloads_pdfs_and_loads_fake_pdfs_in_the_browser(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
+def test_pdfs_are_downloaded_and_pages_that_only_look_like_one_are_loaded_in_the_browser(tmp_path):
+    cache = CacheFileSys(tmp_path)
     browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Log in to read this paper"))
     with LocalSite(PAGES) as site:
         paper, landing = site.url("/paper"), site.url("/landing.pdf")
-        crawl(cache, browser, paper)
-        crawl(cache, browser, landing)
-    assert (cache.has(paper), cache.has(landing)) == ("pdf", "web")
+        assert (capture(cache, browser, paper).type, capture(cache, browser, landing).type) == ("pdf", "web")
     assert browser.urls == [landing]
 
 
@@ -296,12 +275,10 @@ def test_crawler_retries_failures_of_the_run_once_but_not_refusals(tmp_path):
             "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache",
             browser=ScriptedBrowser(), logger=LOGGER, show_progress=False))
 
-    cache = CacheFileSys(str(tmp_path / "cache" / "agent" / "task"))
-    assert [cache.has(url) for url in urls] == ["web", None, "web"]
-    assert cache.failure(urls[1])["attempts"] == 1
+    refused = CacheFileSys(tmp_path / "cache" / "agent" / "task").lookup(urls[1])
+    assert (refused.reason, refused.attempts) == ("blocked: HTTP 403", 1)
     assert calls == {urls[0]: 2, urls[1]: 1, urls[2]: 1}
     assert (report.urls, dict(report.outcomes)) == (3, {"stored": 2, "blocked": 1})
-    assert cache.failure(urls[1])["reason"] == "blocked: HTTP 403"
 
 
 # ------------------------------------------------------------------ evaluation and crawler
@@ -310,39 +287,22 @@ def test_cache_writes_run_outside_the_event_loop(tmp_path, monkeypatch):
     """Every cache write takes a lock and fsyncs, so it runs in a worker thread,
     not on the event loop, where it would stall the captures in progress."""
     on_event_loop = []
-    index_lock = CacheFileSys._index_lock
+    exclusive = CacheFileSys._exclusive
 
-    def recording_index_lock(self):
+    def recording(self):
         try:
             asyncio.get_running_loop()
             on_event_loop.append(True)
         except RuntimeError:  # no event loop runs in this thread
             on_event_loop.append(False)
-        return index_lock(self)
+        return exclusive(self)
 
-    monkeypatch.setattr(CacheFileSys, "_index_lock", recording_index_lock)
-    cache = CacheFileSys(str(tmp_path))
+    monkeypatch.setattr(CacheFileSys, "_exclusive", recording)
+    cache = CacheFileSys(tmp_path)
     failing = StubBrowser(Capture(error="HTTP 503", status=503))
     capturing = StubBrowser(Capture(screenshot_b64=png_b64(), text="Live page", status=200))
     with LocalSite(PAGES) as site:
         load(cache, site.url("/article"), failing)
         load(cache, site.url("/landing.pdf"), capturing)
         load(cache, site.url("/paper"), capturing)
-        assert crawl(cache, failing, site.url("/article?crawled")) == "failed"
-        assert crawl(cache, capturing, site.url("/article?captured")) == "stored"
-    assert on_event_loop == [False] * 5
-
-
-def test_the_crawler_stores_a_redirected_page_once_and_finds_it_by_its_final_url(tmp_path):
-    cache = CacheFileSys(str(tmp_path))
-    final = "https://example.org/landed"
-    browser = StubBrowser(Capture(screenshot_b64=png_b64(), text="Landed", status=200, final_url=final))
-    assert crawl(cache, browser, "https://example.com/moved") == "stored"
-    assert crawl(cache, browser, final) == "cached"  # not captured again
-    with LocalSite(REDIRECTING_PAGES) as site:
-        assert crawl(cache, browser, site.url("/paper-link.pdf")) == "stored"
-        assert crawl(cache, browser, site.url("/paper")) == "cached"
-        link, paper = site.url("/paper-link.pdf"), site.url("/paper")
-
-    assert browser.urls == ["https://example.com/moved"]
-    assert CacheFileSys(str(tmp_path)).redirects() == {final: "https://example.com/moved", paper: link}
+    assert on_event_loop == [False] * 3

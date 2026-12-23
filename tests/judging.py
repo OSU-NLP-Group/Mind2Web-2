@@ -53,7 +53,7 @@ def png(width: int = 40, height: int = 30, color=(220, 0, 0)) -> bytes:
 
 def page_cache(directory, *urls: str, text: str = "Page text", screenshot: bytes | None = None) -> CacheFileSys:
     """A cache with a page at each of ``urls``, by default at :data:`URL`."""
-    cache = CacheFileSys(str(directory))
+    cache = CacheFileSys(directory)
     for url in urls or (URL,):
         cache.put_web(url, text, screenshot or png())
     return cache

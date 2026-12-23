@@ -1,165 +1,68 @@
 /**
- * URL list component — renders URLs with filters, progress bar, and actions.
+ * URL list: the selected task's pages with their issues and review state, a search field, and filters.
  */
 import { getState, setState, subscribe } from '../store.js';
-import { selectUrl, filterUrls } from '../actions.js';
+import { selectUrl, filterUrls, isSettled, $, esc } from '../actions.js';
 
 export function initUrlList() {
-    const searchInput = document.getElementById('url-search');
-    const listEl = document.getElementById('url-list');
-    const statsEl = document.getElementById('url-stats');
-
-    // Search
-    searchInput.addEventListener('input', () => {
-        setState({ urlSearch: searchInput.value });
-    });
-
-    // Content type filter buttons
-    document.querySelectorAll('#url-panel .filter-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const filter = btn.dataset.filter;
-            if (['all', 'web', 'pdf'].includes(filter)) {
-                // Content type filter — radio-like
-                document.querySelectorAll('#url-panel .filter-btn[data-filter="all"], #url-panel .filter-btn[data-filter="web"], #url-panel .filter-btn[data-filter="pdf"]')
-                    .forEach(b => b.classList.remove('active'));
-                btn.classList.add('active');
-                setState({ urlContentFilter: filter });
-            } else if (filter === 'issues') {
-                btn.classList.toggle('active');
-                setState({ urlIssuesFilter: btn.classList.contains('active') });
-            } else if (filter === 'todo') {
-                btn.classList.toggle('active');
-                setState({ urlTodoFilter: btn.classList.contains('active') });
-            }
-        });
-    });
-
-    // Only re-render when URL-related state changes
-    subscribe((s) => {
-        renderUrlList(listEl, s);
-        renderUrlStats(statsEl, s);
-        renderProgressBar(s);
-    }, ['urls', 'selectedUrl', 'selectedTaskId', 'urlSearch', 'urlContentFilter',
-        'urlIssuesFilter', 'urlTodoFilter', 'urlTotal', 'urlReviewedCount']);
-}
-
-function renderUrlList(container, s) {
-    if (!s.selectedTaskId) {
-        container.innerHTML = '<div class="empty-state">Select a task to view URLs</div>';
-        return;
+    $('#url-search').addEventListener('input', (e) => setState({ urlSearch: e.target.value }));
+    for (const button of document.querySelectorAll('#url-panel .filter-btn')) {
+        button.addEventListener('click', () => onFilter(button.dataset.filter));
     }
-
-    const filtered = filterUrls(s);
-
-    if (filtered.length === 0 && s.urls.length > 0) {
-        container.innerHTML = '<div class="empty-state">No URLs match the current filters</div>';
-        return;
-    }
-
-    if (filtered.length === 0) {
-        container.innerHTML = '<div class="empty-state">No URLs in this task</div>';
-        return;
-    }
-
-    const html = filtered.map(u => {
-        const isSelected = u.url === s.selectedUrl;
-        let borderClass = 'clean';
-        if (u.issues?.length > 0) {
-            if (u.reviewed === 'recaptured') {
-                // Batch-recaptured — blue, still needs human review
-                borderClass = 'recaptured';
-            } else if (['ok', 'fixed', 'skip'].includes(u.reviewed)) {
-                borderClass = 'reviewed';
-            } else {
-                borderClass = u.severity === 'definite' ? 'definite' : 'possible';
-            }
-        } else if (u.reviewed === 'recaptured') {
-            borderClass = 'recaptured';
-        } else if (['ok', 'fixed', 'skip'].includes(u.reviewed)) {
-            borderClass = 'reviewed';
-        }
-
-        const checkmark = ['ok', 'fixed'].includes(u.reviewed)
-            ? '<span class="url-reviewed-check">&#10003;</span>' : '';
-
-        return `<div class="url-item${isSelected ? ' selected' : ''}" data-url="${escAttr(u.url)}">
-            <div class="url-border ${borderClass}"></div>
-            <div class="url-info">
-                <div class="url-top-row">
-                    <span class="url-domain">${esc(u.domain)}</span>
-                    <span class="url-badge">${esc(u.content_type)}</span>
-                    ${checkmark}
-                </div>
-                <div class="url-path">${esc(u.path)}</div>
-            </div>
-        </div>`;
-    }).join('');
-
-    container.innerHTML = html;
-
-    // Event delegation for clicks
-    container.onclick = (e) => {
+    $('#url-list').addEventListener('click', (e) => {
         const item = e.target.closest('.url-item');
-        if (item) {
-            const url = item.dataset.url;
-            const s = getState();
-            selectUrl(s.selectedTaskId, url);
-        }
-    };
-
-    // Scroll selected into view
-    const selectedEl = container.querySelector('.url-item.selected');
-    if (selectedEl) {
-        selectedEl.scrollIntoView({ block: 'nearest' });
-    }
+        if (item) selectUrl(item.dataset.url);
+    });
+    subscribe(render, ['urls', 'selectedUrl', 'selectedTaskId', 'urlSearch', 'urlContentFilter', 'urlIssuesFilter',
+                       'urlTodoFilter']);
 }
 
-function renderUrlStats(el, s) {
-    if (!s.selectedTaskId) {
-        el.textContent = 'Select a task';
-        return;
-    }
-    if (s.urls.length === 0) {
-        el.textContent = 'No URLs';
-        return;
-    }
-    const web = s.urls.filter(u => u.content_type === 'web').length;
-    const pdf = s.urls.filter(u => u.content_type === 'pdf').length;
-    const failed = s.urls.filter(u => u.content_type === 'failed').length;
-    const pending = s.urls.filter(u => u.content_type === 'pending').length;
-    const issues = s.urls.filter(u => u.issues?.length > 0).length;
-    const parts = [`${s.urls.length} URLs`];
-    if (web > 0 && pdf > 0) parts.push(`${web} web · ${pdf} PDF`);
-    if (failed > 0) parts.push(`${failed} failed`);
-    if (pending > 0) parts.push(`${pending} not captured`);
-    if (issues > 0) parts.push(`${issues} issues`);
-    el.textContent = parts.join(' · ');
+function onFilter(filter) {
+    const s = getState();
+    if (filter === 'issues') setState({ urlIssuesFilter: !s.urlIssuesFilter });
+    else if (filter === 'todo') setState({ urlTodoFilter: !s.urlTodoFilter });
+    else setState({ urlContentFilter: filter });
 }
 
-function renderProgressBar(s) {
-    const bar = document.getElementById('url-progress-bar');
-    // Progress tracks only issue URLs (yellow/red), not all URLs
-    const issueUrls = s.urls.filter(u => u.issues?.length > 0);
-    const fixedCount = issueUrls.filter(u =>
-        ['ok', 'fixed', 'skip'].includes(u.reviewed) && u.reviewed !== 'recaptured'
-    ).length;
-    const issueTotal = issueUrls.length;
-    if (issueTotal === 0) {
-        bar.style.display = 'none';
-        return;
+function render(s) {
+    for (const button of document.querySelectorAll('#url-panel .filter-btn')) {
+        const filter = button.dataset.filter;
+        button.classList.toggle('active', filter === 'issues' ? s.urlIssuesFilter
+            : filter === 'todo' ? s.urlTodoFilter : s.urlContentFilter === filter);
     }
-    bar.style.display = '';
-    const pct = Math.round((fixedCount / issueTotal) * 100);
-    bar.querySelector('.progress-fill').style.width = pct + '%';
-    bar.querySelector('.progress-text').textContent = `Fixed: ${fixedCount}/${issueTotal} issues`;
+
+    const shown = filterUrls(s);
+    const empty = !s.selectedTaskId ? 'Select a task to view URLs'
+        : s.urls.length ? 'No URLs match the current filters' : 'No URLs in this task';
+    $('#url-list').innerHTML = shown.map((u) => urlItem(u, u.url === s.selectedUrl)).join('')
+        || `<div class="empty-state">${empty}</div>`;
+    $('#url-list .selected')?.scrollIntoView({ block: 'nearest' });
+
+    const issues = s.urls.filter((u) => u.issues.length > 0);
+    const count = (type) => s.urls.filter((u) => u.content_type === type).length;
+    $('#url-stats').textContent = s.selectedTaskId
+        ? [[s.urls.length, 'URLs'], [count('web'), 'web'], [count('pdf'), 'PDF'], [count('failed'), 'failed'],
+           [count('pending'), 'not captured'], [issues.length, 'issues']]
+            .filter(([n], i) => n > 0 || i === 0).map(([n, what]) => `${n} ${what}`).join(' · ')
+        : 'Select a task';
+
+    const settled = issues.filter(isSettled).length;
+    $('#url-progress-bar').style.display = issues.length ? '' : 'none';
+    $('#url-progress-bar .progress-fill').style.width = `${issues.length ? 100 * settled / issues.length : 0}%`;
+    $('#url-progress-bar .progress-text').textContent = `${settled}/${issues.length} issues reviewed`;
 }
 
-function esc(str) {
-    const div = document.createElement('div');
-    div.textContent = str || '';
-    return div.innerHTML;
-}
-
-function escAttr(str) {
-    return (str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+function urlItem(page, isSelected) {
+    const color = page.reviewed === 'recaptured' ? 'recaptured' : isSettled(page) ? 'reviewed' : page.severity || 'clean';
+    return `<div class="url-item${isSelected ? ' selected' : ''}" data-url="${esc(page.url)}" title="${esc(page.url)}">
+        <div class="url-border ${color}"></div>
+        <div class="url-info">
+            <div class="url-top-row">
+                <span class="url-domain">${esc(page.domain)}</span>
+                <span class="url-badge">${esc(page.content_type)}</span>
+                ${isSettled(page) ? '<span class="url-reviewed-check">&#10003;</span>' : ''}
+            </div>
+            <div class="url-path">${esc(page.path)}</div>
+        </div>
+    </div>`;
 }

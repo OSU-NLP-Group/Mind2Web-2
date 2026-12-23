@@ -9,7 +9,6 @@ import base64
 import io
 import logging
 import re
-import threading
 from urllib.parse import urlsplit
 
 import pytest
@@ -18,8 +17,8 @@ from PIL import Image
 from local_site import LocalSite, Route
 from mind2web2 import cli, crawl
 from mind2web2.cli import cache as cache_command
-from mind2web2.crawl import cited_pages, group_url_variants
-from mind2web2.utils.cache_filesys import CacheFileSys
+from mind2web2.crawl import cited_pages
+from mind2web2.utils.cache_filesys import CacheFileSys, Entry
 from mind2web2.utils.page_info_retrieval import Capture
 
 LOGGER = logging.getLogger("test")
@@ -34,54 +33,32 @@ def write_answers(tmp_path, texts: list[str]) -> None:
 
 # ------------------------------------------------------------------ URL discovery
 
-def test_spellings_of_one_page_are_grouped_in_order_of_preference():
-    urls = ["http://www.example.com/a/", "https://example.com/a", "https://example.com/a?utm_source=x",
-            "https://other.org/b", "http://other.org/b", "https://example.com/A", "http://www.example.com/a/"]
-    assert group_url_variants(urls) == [
-        ["https://example.com/a", "https://example.com/a?utm_source=x", "http://www.example.com/a/"],
-        ["https://other.org/b", "http://other.org/b"],
-        ["https://example.com/A"],  # letter case can select another page
-    ]
-
-
-def test_a_spelling_with_an_encoded_hash_is_not_grouped_with_the_page_it_decodes_to():
-    """The cache stores ``?q=C%23`` under ``?q=C#``, which a lookup of ``?q=C`` never finds, and vice versa."""
-    urls = ["https://example.com/search?q=C", "https://example.com/search?q=C%23",
-            "https://example.com/search?q=C%23#top", "https://example.com/search?q=C#top",
-            "http://www.example.com/search?q=C%23&utm_source=x"]
-    assert group_url_variants(urls) == [
-        ["https://example.com/search?q=C", "https://example.com/search?q=C#top"],
-        # as the cache matches raw keys: scheme, www. and UTM parameters aside
-        ["https://example.com/search?q=C%23", "https://example.com/search?q=C%23#top",
-         "http://www.example.com/search?q=C%23&utm_source=x"],
-    ]
-
-
-def test_a_spelling_that_cannot_be_parsed_is_a_group_of_its_own():
-    assert group_url_variants(["https://a.com/x", "http://[::1/x", "http://a.com/x/"]) == [
-        ["https://a.com/x", "http://a.com/x/"], ["http://[::1/x"]]
-
-
-def test_the_cited_pages_are_merged_across_the_answers(tmp_path):
-    write_answers(tmp_path, ["https://b.org/2 and http://www.a.com/1/", "a.com/1 again"])
+def test_the_cited_pages_are_merged_across_the_answers_with_the_best_spelling_first(tmp_path):
+    write_answers(tmp_path, [
+        "https://b.org/2 and http://www.a.com/1/, https://www.a.com/1?utm_source=chatgpt.com",
+        "a.com/1 again, https://a.com/1#top, and http://a.com/1. Letter case can select another page: https://a.com/P/1",
+        "Not web pages: http://user:password@a.com/2, http://[::1]/3"])
     (tmp_path / "answers" / "agent" / "task" / "notes.md").write_text("https://not-an-answer.com/1")
-    assert cited_pages(tmp_path / "answers", "agent", "task") == {
-        "https://b.org/2": [], "https://a.com/1": ["http://www.a.com/1/"]}
-    assert cited_pages(tmp_path / "answers", "agent", "no_such_task") == {}
+    assert cited_pages(tmp_path / "answers", "agent", "task") == [
+        ["https://b.org/2"],
+        ["https://a.com/1", "https://a.com/1#top", "https://www.a.com/1", "http://a.com/1", "http://www.a.com/1/"],
+        ["https://a.com/P/1"],
+    ]
+    assert cited_pages(tmp_path / "answers", "agent", "no_such_task") == []
 
 
 def test_a_crawl_processes_a_bounded_number_of_urls_at_a_time(tmp_path, monkeypatch):
     active = peak = 0
 
-    async def crawl_one_page(url, cache, browser, logger, retry_failed=False, variants=()):
+    async def capture_page(urls, cache, browser, logger):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
         await asyncio.sleep(0.01)
         active -= 1
-        return "stored"
+        return Entry(urls[0], "web", file="x")
 
-    monkeypatch.setattr(crawl, "crawl_one_page", crawl_one_page)
+    monkeypatch.setattr(crawl, "capture_page", capture_page)
     write_answers(tmp_path, [" ".join(f"https://example.com/{i}" for i in range(20))])
     [report] = asyncio.run(crawl.cache_answers(
         "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=None,
@@ -119,49 +96,36 @@ async def not_a_pdf(url, *args, **kwargs):
     return False
 
 
-def crawl_task(tmp_path, monkeypatch, browser) -> crawl.TaskCrawl:
+def crawl_task(tmp_path, monkeypatch, browser, retry_failed: bool = False) -> crawl.TaskCrawl:
     monkeypatch.setattr(crawl, "is_pdf", not_a_pdf)
     [report] = asyncio.run(crawl.cache_answers(
         "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=browser,
-        logger=LOGGER, show_progress=False))
+        logger=LOGGER, show_progress=False, retry_failed=retry_failed))
     return report
+
+
+def task_cache(tmp_path) -> CacheFileSys:
+    return CacheFileSys(tmp_path / "cache" / "agent" / "task")
 
 
 def served(tmp_path, url: str) -> str:
     """What evaluation reads from the task's cache for ``url``: the page text, or why the page is unavailable."""
-    cache = CacheFileSys(str(tmp_path / "cache" / "agent" / "task"))
-    if cache.has(url):
-        return cache.get_web(url, get_screenshot=False)[0]
-    failure = cache.failure(url)
-    return f"unavailable: {failure['reason']}" if failure else "not cached"
+    cache = task_cache(tmp_path)
+    entry = cache.lookup(url)
+    return "not cached" if entry is None else cache.text(entry) if entry.stored else f"unavailable: {entry.reason}"
 
 
 REAL, BROKEN = "https://www.docs.test/Docs/Page", "https://docs.test/docs/page"  # differ in letter case
 
 
-def test_spellings_that_differ_in_letter_case_are_captured_as_different_pages(tmp_path, monkeypatch):
-    write_answers(tmp_path, [f"Source: {REAL}", f"Source: {BROKEN}"])
-    report = crawl_task(tmp_path, monkeypatch, CaseSensitiveSite({REAL: "The documentation page"}))
-    assert (report.urls, dict(report.outcomes)) == (2, {"stored": 2})
-    assert (served(tmp_path, REAL), served(tmp_path, BROKEN)) == ("The documentation page", "404 Not Found")
-
-
-def test_a_page_cached_under_another_letter_case_is_not_this_page(tmp_path, monkeypatch):
+def test_pages_whose_urls_differ_in_letter_case_are_crawled_separately(tmp_path, monkeypatch):
     site = CaseSensitiveSite({REAL: "The documentation page"})
     write_answers(tmp_path, [f"Source: {BROKEN}"])
     crawl_task(tmp_path, monkeypatch, site)
     write_answers(tmp_path, [f"Source: {BROKEN}", f"Source: {REAL}"])  # an answer added after the first crawl
-    assert dict(crawl_task(tmp_path, monkeypatch, site).outcomes) == {"cached": 1, "stored": 1}
+    report = crawl_task(tmp_path, monkeypatch, site)
+    assert (report.urls, dict(report.outcomes)) == (2, {"cached": 1, "stored": 1})
     assert (served(tmp_path, REAL), served(tmp_path, BROKEN)) == ("The documentation page", "404 Not Found")
-
-
-def test_a_failure_recorded_under_another_letter_case_does_not_skip_this_page(tmp_path, monkeypatch):
-    site = CaseSensitiveSite({REAL: "The documentation page"}, unresolvable=("docs.test",))
-    write_answers(tmp_path, [f"Source: {BROKEN}"])
-    crawl_task(tmp_path, monkeypatch, site)
-    write_answers(tmp_path, [f"Source: {BROKEN}", f"Source: {REAL}"])
-    assert dict(crawl_task(tmp_path, monkeypatch, site).outcomes) == {"skipped": 1, "stored": 1}
-    assert served(tmp_path, REAL) == "The documentation page"
 
 
 WITH_WWW, BARE = "https://www.site.test/Docs/Page", "https://site.test/Docs/Page"
@@ -180,77 +144,33 @@ def test_a_page_none_of_whose_spellings_can_be_captured_gets_one_failure_record(
     write_answers(tmp_path, [f"Source: {WITH_WWW}", f"Source: {BARE}"])
     report = crawl_task(tmp_path, monkeypatch, site)
     assert (dict(report.outcomes), site.urls) == ({"failed": 1}, [BARE, WITH_WWW] * 2)  # retried once: not all refused
-    cache = CacheFileSys(str(tmp_path / "cache" / "agent" / "task"))
-    assert list(cache.failures()) == [BARE]
-    record = cache.failure(WITH_WWW)
-    assert (record["reason"], record["blocked"], record["attempts"]) == (
-        f"navigation failed: net::ERR_NAME_NOT_RESOLVED; also tried {WITH_WWW}: blocked: HTTP 403", False, 2)
+    [entry] = task_cache(tmp_path).entries()
+    assert (entry.url, entry.reason, entry.blocked, entry.attempts) == (
+        BARE, f"navigation failed: net::ERR_NAME_NOT_RESOLVED; {WITH_WWW}: blocked: HTTP 403", False, 2)
 
     site = CaseSensitiveSite({}, refusing=("site.test", "www.site.test"))
     assert dict(crawl_task(tmp_path, monkeypatch, site).outcomes) == {"skipped": 1}
-    monkeypatch.setattr(crawl, "is_pdf", not_a_pdf)
-    [report] = asyncio.run(crawl.cache_answers(
-        "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=site,
-        logger=LOGGER, show_progress=False, retry_failed=True))
+    report = crawl_task(tmp_path, monkeypatch, site, retry_failed=True)
     assert (dict(report.outcomes), site.urls) == ({"blocked": 1}, [BARE, WITH_WWW])  # every spelling refused
-    assert CacheFileSys(str(tmp_path / "cache" / "agent" / "task")).failure(BARE)["blocked"] is True
+    assert task_cache(tmp_path).lookup(BARE).blocked
 
 
-def test_retry_failed_retries_a_failure_that_differs_in_letter_case_from_a_stored_page(tmp_path, monkeypatch):
-    """A server may serve another page for ``/Page`` than for ``/page``, so the stored page does not hide its failure."""
-    stored, failed = "https://docs.test/page", "https://docs.test/Page"
-    write_answers(tmp_path, [f"Source: {stored}"])
-    cache = CacheFileSys(str(tmp_path / "cache" / "agent" / "task"))
-    cache.put_web(stored, "Stored page", png_b64())
-    cache.record_failure(failed, "HTTP 503")
-    site = CaseSensitiveSite({stored: "Stored page", failed: "The other page"})
+def test_the_crawl_captures_the_pages_that_only_the_cache_lists(tmp_path, monkeypatch):
+    """The Cache Manager adds pages as pending, and evaluation records failures for the pages it captures live."""
+    cited, asked_for, failed = (f"https://docs.test/{name}" for name in ("cited", "Asked-For", "Seen-In-Evaluation"))
+    write_answers(tmp_path, [f"Source: {cited}"])
+    cache = task_cache(tmp_path)
+    cache.set_pending(asked_for)
+    cache.record_failure(cited, "HTTP 503")
+    cache.record_failure(failed, "navigation failed: no response within 30s")
+    site = CaseSensitiveSite({url: f"Page {url}" for url in (cited, asked_for, failed)})
 
-    [report] = asyncio.run(crawl.cache_answers(
-        "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=site,
-        logger=LOGGER, show_progress=False, retry_failed=True))
-    assert (dict(report.outcomes), site.urls) == ({"cached": 1, "stored": 1}, [failed])
-
-
-def test_retry_failed_also_retries_failures_that_evaluation_recorded(tmp_path, monkeypatch):
-    """Evaluation records failures for the URLs it captures live, which the answers may not contain literally."""
-    listed, unlisted = "https://docs.test/listed", "https://docs.test/Seen-Only-In-Evaluation"
-    write_answers(tmp_path, [f"Source: {listed}"])
-    cache = CacheFileSys(str(tmp_path / "cache" / "agent" / "task"))
-    cache.record_failure(listed, "HTTP 503")
-    cache.record_failure(unlisted, "navigation failed: no response within 30s")
-    site = CaseSensitiveSite({listed: "Listed page", unlisted: "Page seen in evaluation"})
-
-    assert dict(crawl_task(tmp_path, monkeypatch, site).outcomes) == {"skipped": 1}
-    [report] = asyncio.run(crawl.cache_answers(
-        "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=site,
-        logger=LOGGER, show_progress=False, retry_failed=True))
-    assert (dict(report.outcomes), sorted(site.urls)) == ({"stored": 2}, sorted([listed, unlisted]))
-    assert served(tmp_path, unlisted) == "Page seen in evaluation"
-
-    # A task whose answers cite no URL still has its failure records retried.
-    write_answers(tmp_path, ["No sources."])
-    other = "https://docs.test/another-page-seen-in-evaluation"
-    cache.record_failure(other, "HTTP 503")
-    site = CaseSensitiveSite({other: "Another page"})
-    [report] = asyncio.run(crawl.cache_answers(
-        "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache", browser=site,
-        logger=LOGGER, show_progress=False, retry_failed=True))
-    assert (report.urls, dict(report.outcomes), site.urls) == (0, {"stored": 1}, [other])
-
-
-def test_failure_records_are_written_off_the_event_loop(tmp_path, monkeypatch):
-    threads = []
-    record_failure = CacheFileSys.record_failure
-
-    def recording(self, *args, **kwargs):
-        threads.append(threading.current_thread())
-        return record_failure(self, *args, **kwargs)
-
-    monkeypatch.setattr(CacheFileSys, "record_failure", recording)
-    monkeypatch.setattr(crawl, "is_pdf", not_a_pdf)
-    browser = CaseSensitiveSite({}, unresolvable=("down.test",))
-    outcome = asyncio.run(crawl.crawl_one_page("https://down.test/a", CacheFileSys(str(tmp_path)), browser, LOGGER))
-    assert outcome == "failed" and len(threads) == 1 and threads[0] is not threading.main_thread()
+    report = crawl_task(tmp_path, monkeypatch, site)
+    assert (report.urls, dict(report.outcomes), site.urls) == (2, {"skipped": 1, "stored": 1}, [asked_for])
+    write_answers(tmp_path, ["No sources."])  # a task whose answers cite nothing still has its failures retried
+    report = crawl_task(tmp_path, monkeypatch, site, retry_failed=True)
+    assert (report.urls, dict(report.outcomes), sorted(site.urls[1:])) == (2, {"stored": 2}, sorted([cited, failed]))
+    assert served(tmp_path, failed) == f"Page {failed}"
 
 
 def test_a_task_that_cannot_be_read_does_not_stop_the_others(tmp_path, monkeypatch):
@@ -268,7 +188,7 @@ def test_a_task_that_cannot_be_read_does_not_stop_the_others(tmp_path, monkeypat
         "agent", ["broken_index", "broken_answer", "fine"], answers_root=tmp_path / "answers",
         cache_root=tmp_path / "cache", browser=site, logger=LOGGER, show_progress=False))
     by_task = {r.task_id: r for r in reports}
-    assert by_task["broken_index"].error.startswith("Not crawled: CacheIndexError: Cannot read")
+    assert by_task["broken_index"].error.startswith("Not crawled: ValueError: Cannot read")
     assert by_task["broken_answer"].error.startswith("Not crawled: UnicodeDecodeError")
     assert (by_task["fine"].error, dict(by_task["fine"].outcomes)) == (None, {"stored": 1})
 
@@ -332,8 +252,8 @@ def test_cache_command_stores_pages_and_reports_outcomes(tmp_path, monkeypatch, 
         assert task_row(capsys.readouterr().out) == [2, 1, 1, 0, 0, 0, 0]
         assert StubBrowser.instances[-1].urls == []
 
-    cache = CacheFileSys(str(tmp_path / "cache" / "agent" / "task"))
-    assert (cache.has(article), cache.failure(forbidden)["reason"]) == ("web", "blocked: HTTP 403")
+    cache = task_cache(tmp_path)
+    assert (cache.lookup(article).type, cache.lookup(forbidden).reason) == ("web", "blocked: HTTP 403")
 
 
 def test_cache_command_exit_status(tmp_path, monkeypatch, capsys):

@@ -12,11 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from mind2web2 import EvaluatorConfig, eval_runner, results
+from mind2web2 import EvaluatorConfig, eval_runner, pages, results
 from mind2web2.llm_client import JudgeConfig, JudgeError
 from mind2web2.metrics import collect_records, compute_metrics
 from mind2web2.submission import TaskInfo
 
+from judging import page_cache, png
 from offline_eval import FakeLLMClient, SyntheticCache
 
 JUDGE = JudgeConfig(model="judge-x", reasoning_effort="low")
@@ -79,9 +80,9 @@ def toy_script(sources, swallow_errors: bool, batch: bool = False) -> str:
 
 
 def evaluate(tmp_path: Path, monkeypatch, client, script: str, answer: str = "Source: https://a.example/1",
-             overwrite: bool = False) -> tuple[list, Path]:
+             overwrite: bool = False, cache=None) -> tuple[list, Path]:
     """Evaluate ``answer`` as ``answer_1.md``; later calls reuse the same answers and results folders."""
-    monkeypatch.setattr(eval_runner, "CacheFileSys", lambda task_dir: SyntheticCache())
+    monkeypatch.setattr(eval_runner, "CacheFileSys", lambda task_dir: cache or SyntheticCache())
     task_dir = tmp_path / "answers" / "agent" / "toy"
     task_dir.mkdir(parents=True, exist_ok=True)
     (task_dir / "answer_1.md").write_text(answer)
@@ -195,6 +196,34 @@ def test_a_result_is_reused_only_for_the_same_answer_judge_and_script(tmp_path, 
     evaluate(tmp_path, monkeypatch, client, revised, answer="Source: https://b.example/2", overwrite=True)
     assert client.calls > 0
     assert len(saved_results(results_root)) == 1
+
+
+def test_a_result_is_reused_until_a_page_it_used_is_captured_again(tmp_path, monkeypatch):
+    used, unused = TWO_SOURCES[0], "https://c.example/3"
+    cache = page_cache(tmp_path / "pages", *TWO_SOURCES, unused)
+
+    def judged() -> bool:
+        client = JudgedClient()
+        evaluate(tmp_path, monkeypatch, client, toy_script(TWO_SOURCES, swallow_errors=False), cache=cache)
+        return client.calls > 0
+
+    assert judged() and not judged()
+    cache.put_web(unused, "Another text", png())
+    cache.put_web(used, "Page text", png())  # captured again, with the same content
+    cache.set_review(used, "ok")
+    assert not judged()
+    cache.put_web(used, "Another text", png())
+    assert judged() and not judged()
+
+    async def capture_page(urls, cache, browser, logger):
+        return cache.put_web(urls[0], "Captured live", png())
+
+    monkeypatch.setattr(pages, "capture_page", capture_page)
+    cache.set_pending(used)  # a person asked for a new capture
+    assert judged() and not judged()
+    for url in (*TWO_SOURCES, unused):
+        cache.remove(url)
+    assert not judged()  # the cache can be deleted without losing the results
 
 
 def test_after_a_failed_judge_request_no_further_requests_are_sent_for_the_answer(tmp_path, monkeypatch):

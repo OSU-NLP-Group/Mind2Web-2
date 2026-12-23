@@ -190,7 +190,7 @@ body {
     align-items: center;
     justify-content: center;
     font-size: 10px;
-    color: var(--c-text-secondary);
+    color: var(--c-text);
     font-weight: 500;
 }
 
@@ -226,8 +226,6 @@ body {
 }
 .task-item:hover { background: var(--c-hover); }
 .task-item.selected { background: var(--c-selected); color: var(--c-selected-text); }
-.task-item.selected .task-detail,
-.task-item.selected .task-issue-count { color: rgba(255,255,255,.75); }
 
 .task-dot {
     width: 8px; height: 8px;
@@ -252,6 +250,9 @@ body {
     margin-top: 1px;
 }
 .task-issue-count { color: var(--c-danger); font-weight: 500; }
+.task-issue-count.settled { color: var(--c-success); }
+.task-item.selected .task-detail,
+.task-item.selected .task-issue-count { color: rgba(255,255,255,.75); }
 
 /* URL item */
 .url-item {
@@ -442,14 +443,6 @@ body {
     text-align: center;
     line-height: 1.8;
 }
-.screenshot-loading {
-    position: absolute;
-    top: 40%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    color: var(--c-text-muted);
-    font-size: 13px;
-}
 
 .text-content {
     padding: 12px 16px;
@@ -515,7 +508,6 @@ body {
 .status-text { font-size: 11px; color: var(--c-text-muted); }
 .status-text.warning { color: var(--c-warning-dark); }
 .status-text.success { color: var(--c-success); }
-.status-text.error { color: var(--c-danger); }
 
 /* ===== Toast ===== */
 .toast {
@@ -535,6 +527,7 @@ body {
     pointer-events: none;
     max-width: 500px;
     text-align: center;
+    overflow-wrap: anywhere;
 }
 .toast.visible {
     transform: translateX(-50%) translateY(0);

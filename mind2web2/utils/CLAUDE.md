@@ -2,40 +2,14 @@
 
 ## Modules
 
-### cache_filesys.py — File-Based Webpage Cache
-`CacheFileSys`: the cached pages of one task (one instance per task directory).
-
-**Directory layout:**
-```
-task_dir/
-├── index.json      # {storage key: "web"|"pdf"}
-├── failures.json   # {storage key: {"reason", "blocked", "attempts", "time"}}
-├── redirects.json  # {storage key of a final URL: storage key of the page captured there}
-├── <md5(key)>.txt  # web page text (Markdown)
-├── <md5(key)>.jpg  # web page screenshot
-├── <md5(key)>.pdf  # PDF
-```
-
-**Key methods:**
-- `put_web(url, text, screenshot, final_url=None)` / `put_pdf(url, pdf_bytes, final_url=None)`: store a page under `storage_key(url)` (fragment removed, percent-decoded, trailing slash removed), replacing any page under the same key whatever its type; return the page's URL as `lookup` returns it. `final_url` is the URL the content was served at after redirects; see **Redirects** below.
-- `get_web(url)` → `(text, jpeg_bytes)`; `get_pdf(url)` → `pdf_bytes`; `has(url)` → `"web"` | `"pdf"` | `None`
-- `lookup(url, ignore_case=True, follow_redirects=True)` → the URL of the cached page `url` refers to, or `None`; `get_all_urls()` lists these URLs; `remove(url)` deletes a page and its files. A URL from `lookup` or `get_all_urls` passed to any method addresses the same page.
-- `redirects()`: the recorded final URLs that `lookup` resolves, each with its page's URL.
-- `record_failure(url, reason, blocked=False)`, `failure(url)`, `failure_url(url)`, `failures()`, `clear_failure(url)`: URLs whose capture failed, matched like pages; `failures(ignore_case=True)` lists them by URL, as `lookup` returns URLs, and `failure_url` returns the listed URL of the record `url` matches. `blocked` means the site refused the automated browser, so a person may still capture the page. Storing a page clears its URL's failure record, a record is ignored while a page is stored for its URL, and `remove` deletes the ignored records whose URL matches the page by a rule that respects letter case (a URL differing in letter case only may be another page, so its record is kept).
-
-**Persistence:** every change is on disk, fsynced, when it returns. Each file is replaced atomically (a page's text and screenshot are two files), and each change, including deleting the files of a replaced page, runs under an `flock` on the task directory with `index.json`, `failures.json`, and `redirects.json` re-read and merged, so the crawler, an eval run, and the Cache Manager can write to one task at the same time, and an interrupted crawl keeps the pages it stored. There is no separate save step. One of these files that exists but cannot be read raises `CacheIndexError` instead of being treated as empty.
-
-**URL matching** (`lookup`). A key that `storage_key` would change again (a decoded `#` or `%XX`, or a trailing slash from `//`; a "raw" key) is found only through a URL whose storage key is that key, or is raw with the same form once UTM parameters, the scheme, and `www.` are disregarded; a URL with a raw storage key finds no other key, since normalizing it can turn it into another page's URL (`?q=C%23` into `?q=C`). Other keys are found by these rules, first hit wins:
-1. `url` is the key
-2. `normalize_url_keep_case(url)` is the key, or the key has the same case-preserving normalized form (dictionary index; the earliest stored wins)
-3. a surface variant of `url` is the key (scheme, `www.`, UTM suffixes, percent-encoding forms, trailing slash). Runs only when 1-2 miss; it finds keys whose normalized form changes under percent-decoding.
-4. the key has the same lowercased form `normalize_url_simple(url)`
-
-Rules 1-3 respect letter case and rule 4 disregards it, so that, among pages stored for URLs that differ only in letter case (which a server may serve as different pages), a URL finds the one with its own letter case, and another only when there is none. `lookup(url, ignore_case=False)` and `failure(url, ignore_case=False)` skip rule 4, for callers such as the crawler that must not take a page of another letter case for this one; recording or clearing a failure always matches that way. Pages, failure records, and redirect records are matched by one implementation, `_UrlIndex`.
-
-**Redirects.** A page whose capture ended at another URL (its final URL: another `page_form`, http(s)) is stored once, under the URL requested, and `redirects.json` maps the final URL to it. When rules 1-3 find no page, they are applied to the recorded final URLs; rule 4 is then applied to pages, and after that to final URLs. A redirect recorded in the query's letter case therefore wins over a page stored under another letter case. A final URL is not recorded when rules 1-3 find a page for it (the on-disk index included); one final URL has one record, so the latest capture that ended at it, in any case-respecting spelling, answers for it; storing a page deletes the records whose final URL rules 1-3 match to it, storing a page again deletes the records pointing to its previous capture, and removing a page deletes the records pointing to it. A final URL's failure record is kept: it is ignored while the final URL resolves to a page, and applies again once that page is removed (`remove` deletes only the failure records the page itself hides). `lookup(url, follow_redirects=False)` finds only a page stored for `url` itself, for callers that delete or change what they find.
-
-**Pages not yet stored** (`page_form(url)`): the form by which the crawler groups a task's spellings of one page and the Cache Manager keeps one pending entry per page: `normalize_url_keep_case(url)`, so spellings that differ in letter case are different pages, as in rule 2; a spelling whose storage key is raw is matched by the raw-key form instead, as `lookup` matches it.
+### cache_filesys.py — The Page Cache of a Task
+`CacheFileSys(task_dir)`; the module docstring shows the files. `index.json` has one `Entry` per page: `web` or `pdf` (stored), `failed` (with the reason), or `pending` (a person asked for it in the Cache Manager).
+- `lookup(url)`: what evaluation uses: the stored page, or else the failure; `None` if the page is still to be captured. A page is also found by the URL that its capture was redirected to. `entry(url)` is the entry of `url` itself, whatever its type.
+- `text(entry)`, `screenshot(entry)`, `pdf(entry)`: the content.
+- `put_web()`, `put_pdf()`, `record_failure()`, `set_pending()`, `set_review()`, `rename()`, `remove()`: changes. Each is on disk when it returns, and several processes can change one task at once.
+- Pages are identified by `url_tools.page_key(url)`, never by comparing URLs.
+- `Entry.version` changes when the page's content does. Results record it, and are not reused once it differs.
+- A cache written in the earlier format (`index.json` with a content type per URL) is read as it is, and converted by the first change.
 
 ### page_info_retrieval.py — Browser Capture
 **`BatchBrowserManager`**: one shared Chromium browser (patchright) for concurrent captures.
@@ -52,18 +26,12 @@ Every log is written twice: a readable `.log` file (INFO and above) and a `.json
 - `ReadableFormatter`: `HH:MM:SS.mmm LEVEL message`, then the detail fields `claim`, `reasoning`, `result`, `error` (cut after `MAX_DETAIL_CHARS`) and the traceback, indented below the line. Other `extra` fields appear only in the `.jsonl` file, so a message must say what happened on its own.
 - `ConsoleFormatter`: the message alone, with a `warning:` or `error:` prefix, colored only on a terminal without `NO_COLOR`.
 
-### url_tools.py — URL Normalization & Extraction
-- `normalize_url_keep_case(url)`: A normalized form that keeps letter case (UTM parameters and fragment removed, percent-decoded, trailing slash removed, `https`, no `www.`); `cache_filesys.page_form()` is built on it
-- `normalize_url_simple(url)`: `normalize_url_keep_case(url)` lowercased; the form under which cache lookups disregard letter case
-- `remove_utm_parameters(url)`: Strip all `utm_*` query params
-- `normalize_url_for_browser(url)`: Ensure URL has protocol for navigation
-- `regex_find_urls(text)`: `http(s)://` and `www.` URLs, and URLs that begin with their host if they have a path and a known top-level domain (`example.com/page`), in Markdown or plain text, in order of appearance; keeps balanced parentheses and brackets (Wikipedia titles, `?filter[type]=x`) and `|`, removes Markdown escapes, emphasis delimiters, and trailing punctuation, stops at CJK punctuation
+### url_tools.py — URLs
+- `web_url(url)`: the form to open: with a scheme, and without Markdown escapes and tracking parameters. `ValueError` for anything that is not the URL of a web page, such as `N/A`.
+- `page_key(url)`: the identity of a page. Spellings that differ in the scheme, `www.`, percent-encoding, a trailing slash, tracking parameters, or the fragment have the same key; those that differ in the letter case of the path or query do not.
+- `regex_find_urls(text)`: the URLs in Markdown or plain text.
 
 ### load_eval_script.py — Dynamic Script Loading
 `load_eval_script(path)`: Dynamically imports a Python file and returns its `evaluate_answer` coroutine.
 - Validates the function exists, is async, and has required parameters
 - Uses unique module names to avoid namespace collisions
-
-### misc.py — Small Helpers
-- `normalize_url_markdown(url)`: Remove markdown escape chars from URLs
-- `text_dedent(str)`: `textwrap.dedent().strip()`

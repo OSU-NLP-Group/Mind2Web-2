@@ -1,104 +1,60 @@
-"""URL normalization shared by the page cache and the crawler, and URL extraction from answer text."""
+"""URLs: the form to open, the identity of the page they name, and the ones that an answer's text contains."""
 import re
 from typing import List, Optional
-from urllib.parse import urldefrag, unquote, urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import quote, unquote, unquote_plus, urlsplit, urlunsplit
 
 import validators
 
-
-def remove_utm_parameters(url: str) -> str:
-    """Remove all UTM tracking parameters from URL."""
-    parsed = urlparse(url)
-
-    # If there are no query parameters, return original URL
-    if not parsed.query:
-        return url
-
-    # Parse query parameters
-    params = parse_qs(parsed.query, keep_blank_values=True)
-
-    # Filter out all utm_* parameters
-    filtered_params = {k: v for k, v in params.items() if not k.startswith('utm_')}
-
-    # Reconstruct query string
-    new_query = urlencode(filtered_params, doseq=True)
-
-    # Reconstruct URL
-    return urlunparse((
-        parsed.scheme,
-        parsed.netloc,
-        parsed.path,
-        parsed.params,
-        new_query,
-        parsed.fragment
-    ))
+_SCHEME_RE = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_MARKDOWN_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
+# Query parameters that only record how a visitor came to the page
+_TRACKING_RE = re.compile(r"utm_\w+|gclid|dclid|gbraid|wbraid|fbclid|msclkid|ttclid|twclid|yclid|igshid|mc_[ce]id|srsltid|"
+                          r"_ga|_gl", re.IGNORECASE)
+# Characters that mean the same whether percent-encoded or not, in a segment of the path and in the query
+_PATH_SAFE = "!$&'()*+,;=:@"
+_QUERY_SAFE = "!$'()*,;:@/?"
 
 
+def web_url(url: str) -> str:
+    """``url``, given as an answer or a script writes it, in the form to open.
 
-def normalize_url_keep_case(url: str) -> str:
-    """A normalized form of ``url`` that keeps its letter case.
-
-    UTM parameters and the fragment are removed, the URL is percent-decoded,
-    a trailing slash is removed, ``http`` becomes ``https``, and ``www.`` is
-    dropped.  UTM parameters are removed both before and after decoding, so
-    encoded ones are removed too.  Letter case is kept because a server may
-    serve different pages for paths that differ only in case.
+    A missing scheme becomes ``https``, Markdown's escape backslashes are
+    removed, and so are query parameters that only track how a visitor came to
+    the page, such as ``utm_source``.  Raises ``ValueError`` unless the result is
+    an http(s) URL whose host has a domain, so also for texts such as ``N/A``
+    and e-mail addresses.
     """
-
-    url=remove_utm_parameters(url)
-    # Remove fragment
-    url_no_frag, _ = urldefrag(url)
-
-    # Decode URL encoding
-    decoded = unquote(url_no_frag)
-
-    # Remove trailing slash (except for root)
-    if decoded.endswith('/') and len(decoded) > 1 and not decoded.endswith('://'):
-        decoded = decoded[:-1]
-
-    # Remove all UTM parameters
-    parsed = urlparse(decoded)
-    if parsed.query:
-        params = parse_qs(parsed.query, keep_blank_values=True)
-        # Filter out all utm_* parameters
-        filtered_params = {k: v for k, v in params.items() if not k.startswith('utm_')}
-        # Reconstruct query string
-        new_query = urlencode(filtered_params, doseq=True)
-        decoded = urlunparse((
-            parsed.scheme,
-            parsed.netloc,
-            parsed.path,
-            parsed.params,
-            new_query,
-            parsed.fragment
-        ))
-
-    # Normalize scheme
-    if decoded.startswith('http://'):
-        decoded = 'https://' + decoded[7:]
-
-    # Remove www prefix for comparison
-    if '://www.' in decoded:
-        decoded = decoded.replace('://www.', '://')
-
-    return decoded
+    url = _MARKDOWN_ESCAPE_RE.sub(r"\1", url.strip())
+    parts = urlsplit(url if _SCHEME_RE.match(url) else f"https://{url}")
+    if parts.scheme not in ("http", "https") or not re.fullmatch(r"[^\s.@][^\s@]*\.[^\s@]+", parts.netloc):
+        raise ValueError(f"not the URL of a web page: {url!r}")
+    query = "&".join(p for p in parts.query.split("&") if not _TRACKING_RE.fullmatch(p.partition("=")[0]))
+    return urlunsplit(parts._replace(query=query))
 
 
-def normalize_url_simple(url: str) -> str:
-    """The form under which two URLs count as the same page for cache lookups that disregard letter case.
+def page_key(url: str) -> str:
+    """The identity of the page that ``url`` names: a normalized URL, the same for every spelling of the page's URL.
 
-    It is :func:`normalize_url_keep_case` lowercased.
+    Spellings may differ in the scheme, ``www.``, a default port, letter case in
+    the host, percent-encoding, trailing slashes, tracking parameters
+    (:func:`web_url`), and the fragment, unless it is a route that the page's
+    script resolves (``#/...`` or ``#!...``).  They do not differ in the letter
+    case of the path or the query, since a server may serve different pages for
+    those.  The key of a string that is not the URL of a web page is the string
+    itself.
     """
-    return normalize_url_keep_case(url).lower()
+    try:
+        parts = urlsplit(web_url(url))
+    except ValueError:
+        return url.strip()
+    host = parts.netloc.lower().removeprefix("www.")
+    host = host.removesuffix(":80").removesuffix(":443").removesuffix(".")
+    path = "/".join(quote(unquote(segment), safe=_PATH_SAFE) for segment in parts.path.split("/")).rstrip("/")
+    query = "&".join("=".join(quote(unquote_plus(piece), safe=_QUERY_SAFE) for piece in parameter.split("=", 1))
+                     for parameter in parts.query.split("&") if parameter)
+    fragment = parts.fragment.rstrip("/") if parts.fragment.startswith(("/", "!")) else ""
+    return urlunsplit(("https", host, path, query, fragment))
 
-
-
-def normalize_url_for_browser(url: str) -> str:
-    """``url`` without UTM parameters, with ``https://`` prepended if it has no ``http``, ``https``, or ``ftp`` scheme."""
-    url=remove_utm_parameters(url)
-    if not url.startswith(('http://', 'https://', 'ftp://')):
-        return f'https://{url}'
-    return url
 
 # A URL runs until whitespace, a delimiter that cannot appear unencoded in a URL,
 # or CJK / typographic punctuation.  A backslash may escape ASCII punctuation
@@ -115,7 +71,6 @@ _BARE_HOST = r"(?<![A-Za-z0-9_\u00c0-\u024f/.@:%-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?:
 _URL_START = rf"(?:https?://|(?<![\w/.@-])www\.|{_BARE_HOST})"
 _URL_RE = re.compile(rf"{_URL_START}{_URL_CHAR}+", re.IGNORECASE)
 _URL_START_RE = re.compile(_URL_START, re.IGNORECASE)
-_MARKDOWN_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
 _TRAILING_PUNCTUATION = ".,;:!?*'|("
 _CLOSING = {")": "(", "]": "["}
 _EMPHASIS = ("~~", "__", "_")  # closing delimiters of Markdown emphasis that a URL can absorb

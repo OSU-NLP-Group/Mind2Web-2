@@ -1,610 +1,290 @@
 /**
- * Main entry point for Cache Manager Web UI.
+ * The Cache Manager's page: toolbar, keyboard shortcuts, file drops, and events from the server.
  */
 import { getState, setState, subscribe } from './store.js';
 import * as api from './api.js';
-import { selectTask, selectUrl, reloadCurrentTask, updateReviewProgress, incrementTaskIssueFixedCount, showStatus, toast, filterUrls, $ } from './actions.js';
+import { refresh, showOverview, selectTask, selectUrl, filterUrls, isStored, toast, $ } from './actions.js';
 import { initTaskPanel } from './components/task-panel.js';
 import { initUrlList } from './components/url-list.js';
 import { initPreview } from './components/preview.js';
 
-// ============================================================
-// Initialization
-// ============================================================
-
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
     initTaskPanel();
     initUrlList();
     initPreview();
     initToolbar();
     initKeyboardShortcuts();
-    initSSE();
-    initDragDrop();
+    initFileDrop();
+    api.subscribeEvents(onServerEvent);
 
-    // Check if cache was auto-loaded
-    api.getStatus().then(async status => {
-        if (status.loaded) {
-            const result = await api.loadCache(status.agent_path);
-            refreshAfterLoad(result);
-        }
-    }).catch(() => {});
+    const status = await api.getStatus();
+    if (status.loaded) await load(status.agent_path);
 });
 
-// ============================================================
-// Toolbar
-// ============================================================
+// ---------------------------------------------------------------- the loaded folder
+
+async function load(path) {
+    $('#agent-info').textContent = 'Reading the cached pages...';
+    try {
+        const result = await api.loadCache(path);
+        setState({ loaded: true, agentName: result.agent_name, agentPath: result.agent_path });
+        showOverview(result);
+        showBatch(await api.getBatchStatus());  // one keeps running while its folder is loaded again
+        await refresh();
+        const skipped = result.total_tasks - result.loaded_tasks;
+        if (skipped) toast(`${skipped} of ${result.total_tasks} folders hold no readable cache (see the server's log)`, 'warning');
+    } catch (err) {
+        toast(`Cannot load ${path}: ${err.message}`, 'error');
+    }
+    showFolder(getState());
+}
+
+function showFolder(s) {
+    $('#agent-info').textContent = s.loaded ? s.agentName : 'No cache loaded';
+    $('#agent-info').title = s.agentPath;
+}
+
+async function onOpenFolder() {
+    const path = prompt('Path of an agent\'s cache folder:', getState().agentPath)?.trim();
+    if (!path) return;
+    if (path !== getState().agentPath) setState({ selectedTaskId: null, selectedUrl: null, urls: [], answers: [] });
+    await load(path);
+}
+
+// ---------------------------------------------------------------- edits of the selected page
+
+/** Run `change(taskId, page)`, then show its effect and the message `done`, or why it was refused. */
+async function edit(change, done) {
+    const { selectedTaskId, selectedUrl, urls } = getState();
+    const page = urls.find((u) => u.url === selectedUrl);
+    if (!page) return;
+    try {
+        await change(selectedTaskId, page);
+        toast(done, 'success');
+    } catch (err) {
+        toast(err.message, 'error');
+    }
+    await refresh();
+}
+
+const onAccept = () => edit((taskId, page) => api.acceptUrl(taskId, page.url), 'Marked as reviewed');
+const onFlag = () => edit((taskId, page) => api.flagUrl(taskId, page.url), 'Flagged; its stored content is kept');
+const onReset = () => confirmed('It stays listed as not captured, and evaluation captures it live until you capture it.')
+    && edit((taskId, page) => api.resetUrl(taskId, page.url), 'Reset: the page is not captured');
+const onDelete = () => confirmed('It is no longer listed. This cannot be undone.')
+    && edit((taskId, page) => api.deleteUrl(taskId, page.url), 'Deleted');
+
+/** Ask before something recorded about the selected page is deleted. */
+function confirmed(consequence) {
+    const s = getState();
+    const page = s.urls.find((u) => u.url === s.selectedUrl);
+    if (!page || page.content_type === 'pending') return true;
+    const record = isStored(page) ? 'stored content' : 'record of the failed capture';
+    return confirm(`Delete the ${record} of ${page.url}?\n\n${consequence}`);
+}
+
+function onRename() {
+    const url = getState().selectedUrl;
+    const newUrl = url && prompt('New URL of this page:', url)?.trim();
+    if (!newUrl || newUrl === url) return;
+    edit(async (taskId, page) => {
+        const renamed = await api.renameUrl(taskId, page.url, newUrl);
+        setState({ selectedUrl: renamed.url });
+    }, 'URL changed');
+}
+
+async function onAdd() {
+    const taskId = getState().selectedTaskId;
+    const url = taskId && prompt('URL of the page to add:')?.trim();
+    if (!url) return;
+    try {
+        const added = await api.addUrl(taskId, url);
+        await refresh();
+        await selectUrl(added.url);
+        toast('Added as not captured', 'success');
+    } catch (err) {
+        toast(err.message, 'error');
+    }
+}
+
+function onUpload(file) {
+    const kind = /\.pdf$/i.test(file.name) ? 'pdf' : /\.(mhtml|mht)$/i.test(file.name) ? 'mhtml' : null;
+    if (!getState().selectedUrl) toast('Select a URL first', 'error');
+    else if (!kind) toast('Only .pdf, .mhtml, and .mht files can be stored', 'error');
+    else edit((taskId, page) => api.uploadFile(taskId, page.url, kind, file), `Stored ${file.name}`);
+}
+
+/** Open the selected page in a new tab, to be captured there with the extension. */
+async function onRecapture() {
+    const { selectedTaskId, selectedUrl } = getState();
+    if (!selectedUrl) return;
+    if (!/^https?:\/\//i.test(selectedUrl)) {  // URLs come from the answers: a javascript: one would run in this page
+        toast(`Not an http(s) URL: ${selectedUrl}`, 'error');
+        return;
+    }
+    await api.setCaptureTarget(selectedTaskId, selectedUrl).catch(() => {});
+    window.open(selectedUrl, '_blank', 'noopener');  // without window.opener, the page cannot navigate this tab
+    toast('Once the page shows its content, capture it with the extension (Alt+Shift+C).');
+}
+
+// ---------------------------------------------------------------- batch capture
+
+function showBatch({ active, total = 0, completed = 0 }) {
+    setState({ batchActive: active, batchTotal: total, batchCompleted: completed });
+}
+
+async function onStartBatch() {
+    try {
+        const { total } = await api.startBatch();
+        if (total) toast(`${total} pages are queued. Click the extension's icon to capture them.`, 'success');
+        else toast('No page needs a capture.');
+    } catch (err) {
+        toast(err.message, 'error');
+    }
+}
+
+/** End the batch; the extension notices when it next asks for the batch's status. */
+async function onStopBatch() {
+    if (!confirm('Stop the batch? The pages it has not captured yet stay red.')) return;
+    try {
+        await api.stopBatch();
+    } catch (err) {
+        toast(err.message, 'error');
+    }
+}
+
+function onServerEvent({ type, ...data }) {
+    if (type === 'capture_complete') {
+        if (data.warning) toast(`Stored ${data.url}, but ${data.warning}.`, 'warning');
+        else if (!getState().batchActive) toast(`Captured ${data.url}`, 'success');
+        refresh();
+    }
+    if (type === 'batch_started' || type === 'batch_progress') showBatch({ active: true, ...data });
+    if (type === 'batch_complete' || type === 'batch_stopped') {
+        showBatch({ active: false });
+        toast(type === 'batch_stopped' ? 'The batch was stopped.'
+            : `The batch is complete (${data.total} pages). Review the blue pages.`, 'success');
+    }
+    if (type === 'batch_captcha') {
+        toast(`The batch waits for you to solve a CAPTCHA (${data.captcha_type}) in its tab.`, 'warning');
+    }
+}
+
+// ---------------------------------------------------------------- toolbar
 
 function initToolbar() {
-    $('#btn-open').addEventListener('click', onOpenFolder);
-    $('#btn-refresh').addEventListener('click', onRefresh);
-    $('#btn-prev-issue').addEventListener('click', () => navigateIssue(-1));
-    $('#btn-next-issue').addEventListener('click', () => navigateIssue(1));
-    $('#btn-mark-reviewed').addEventListener('click', onMarkReviewed);
-    $('#btn-open-browser').addEventListener('click', onOpenInBrowser);
-    $('#btn-flag-issue').addEventListener('click', onFlagAsIssue);
-    $('#btn-reset-url').addEventListener('click', onResetUrl);
-    $('#btn-edit-url').addEventListener('click', onEditUrl);
-    $('#btn-add-url').addEventListener('click', onAddUrl);
-    $('#btn-delete-url').addEventListener('click', onDeleteUrl);
-    $('#btn-upload-pdf').addEventListener('click', () => $('#pdf-picker').click());
-    $('#btn-upload-mhtml').addEventListener('click', onUploadMhtml);
-    $('#btn-recapture').addEventListener('click', onRecapture);
-    $('#btn-batch').addEventListener('click', onBatchRecapture);
-    $('#btn-batch-stop').addEventListener('click', onStopBatch);
-
-    // MHTML file picker callback
-    $('#mhtml-picker').addEventListener('change', async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        const s = getState();
-        if (!s.selectedTaskId || !s.selectedUrl) return;
-        try {
-            showStatus('Uploading MHTML...', 'warning');
-            await api.uploadMhtml(s.selectedTaskId, s.selectedUrl, file);
-            toast('MHTML uploaded successfully', 'success');
-            await reloadCurrentTask();
-        } catch (err) {
-            toast('MHTML upload failed: ' + err.message, 'error');
-        }
-        e.target.value = '';
-    });
-
-    // PDF file picker callback
-    $('#pdf-picker').addEventListener('change', async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        const s = getState();
-        if (!s.selectedTaskId || !s.selectedUrl) return;
-        try {
-            showStatus('Uploading PDF...', 'warning');
-            await api.uploadPdf(s.selectedTaskId, s.selectedUrl, file);
-            toast('PDF uploaded — content type switched to PDF', 'success');
-            setState({ contentVersion: s.contentVersion + 1 });
-            await reloadCurrentTask();
-            await updateReviewProgress();
-        } catch (err) {
-            toast('PDF upload failed: ' + err.message, 'error');
-        }
-        e.target.value = '';
+    const buttons = {
+        '#btn-open': onOpenFolder, '#btn-refresh': () => load(getState().agentPath),
+        '#btn-prev-issue': () => visitIssue(-1), '#btn-next-issue': () => visitIssue(1),
+        '#btn-batch': onStartBatch, '#btn-batch-stop': onStopBatch,
+        '#btn-mark-reviewed': onAccept, '#btn-flag-issue': onFlag, '#btn-reset-url': onReset,
+        '#btn-edit-url': onRename, '#btn-delete-url': onDelete, '#btn-add-url': onAdd,
+        '#btn-recapture': onRecapture, '#btn-upload': () => $('#file-picker').click(),
+    };
+    for (const [selector, onClick] of Object.entries(buttons)) $(selector).addEventListener('click', onClick);
+    $('#file-picker').addEventListener('change', (e) => {
+        if (e.target.files[0]) onUpload(e.target.files[0]);
+        e.target.value = '';  // so that picking the same file again is a change
     });
 
     subscribe((s) => {
-        $('#btn-refresh').disabled = !s.loaded;
-        const hasIssues = s.issueIndex.length > 0;
-        $('#btn-prev-issue').disabled = !hasIssues;
-        $('#btn-next-issue').disabled = !hasIssues;
-        if (hasIssues && s.issueCursor >= 0) {
-            $('#issue-counter').textContent = `Issue ${s.issueCursor + 1}/${s.issueIndex.length}`;
-        } else {
-            $('#issue-counter').textContent = hasIssues ? `${s.issueIndex.length} issues` : '';
-        }
-        $('#agent-info').textContent = s.loaded
-            ? `${s.agentName} | ${s.stats.total_tasks || 0} tasks | ${s.stats.total_urls || 0} URLs`
-            : 'No cache loaded';
-        const hasUrl = !!(s.selectedTaskId && s.selectedUrl);
-        const hasTask = !!s.selectedTaskId;
-        $('#btn-mark-reviewed').disabled = !hasUrl;
-        $('#btn-open-browser').disabled = !hasUrl;
-        $('#btn-flag-issue').disabled = !hasUrl;
-        $('#btn-reset-url').disabled = !hasUrl;
-        $('#btn-edit-url').disabled = !hasUrl;
-        $('#btn-add-url').disabled = !hasTask;
-        $('#btn-delete-url').disabled = !hasUrl;
-        $('#btn-upload-pdf').disabled = !hasUrl;
-        $('#btn-upload-mhtml').disabled = !hasUrl;
-        $('#btn-recapture').disabled = !hasUrl;
-        // Batch button: enabled when there are definite-severity issues
-        const hasDefiniteIssues = s.issueIndex.some(i => i.severity === 'definite');
-        $('#btn-batch').disabled = !hasDefiniteIssues || s.batchActive;
+        const enable = (selectors, enabled) => {
+            for (const element of document.querySelectorAll(selectors)) element.disabled = !enabled;
+        };
+        enable('#btn-refresh', s.loaded);
+        enable('#btn-prev-issue, #btn-next-issue', s.issues.length > 0);
+        enable('#btn-batch', !s.batchActive && s.issues.some((i) => i.severity === 'definite'));
+        enable('#btn-add-url', s.selectedTaskId);
+        enable('#btn-mark-reviewed, #btn-flag-issue, #btn-reset-url, #btn-edit-url, #btn-delete-url, #btn-upload, '
+               + '#btn-recapture', s.selectedUrl);
         $('#btn-batch-stop').style.display = s.batchActive ? '' : 'none';
-        // Batch status display
-        const batchEl = $('#batch-status');
-        if (s.batchActive) {
-            batchEl.textContent = `Batch: ${s.batchCompleted}/${s.batchTotal}`;
-        } else {
-            batchEl.textContent = '';
-        }
-    }, ['loaded', 'issueIndex', 'issueCursor', 'agentName', 'stats',
-        'selectedTaskId', 'selectedUrl', 'batchActive', 'batchCompleted', 'batchTotal']);
+        $('#batch-status').textContent = s.batchActive ? `Batch: ${s.batchCompleted}/${s.batchTotal}` : '';
+        const settled = s.tasks.reduce((sum, t) => sum + t.issue_reviewed_count, 0);
+        $('#review-progress').textContent = s.issues.length ? `${settled}/${s.issues.length} issues reviewed` : '';
+        $('#issue-counter').textContent = !s.issues.length ? ''
+            : s.issueCursor < 0 ? `${s.issues.length} issues` : `Issue ${s.issueCursor + 1}/${s.issues.length}`;
+        showFolder(s);
+    }, ['loaded', 'agentName', 'agentPath', 'tasks', 'issues', 'issueCursor', 'selectedTaskId', 'selectedUrl',
+        'batchActive', 'batchCompleted', 'batchTotal']);
 }
 
-// ============================================================
-// Actions
-// ============================================================
+// ---------------------------------------------------------------- moving between pages
 
-async function onOpenFolder() {
-    const path = prompt('Enter the path to an agent cache folder:\n\nExample: /Users/you/data/JudyAgent');
-    if (!path) return;
-    try {
-        showStatus('Loading cache...', 'warning');
-        const result = await api.loadCache(path.trim());
-        refreshAfterLoad(result);
-        toast(`Loaded ${result.loaded_tasks}/${result.total_tasks} tasks`, 'success');
-    } catch (err) {
-        toast('Failed to load: ' + err.message, 'error');
-        showStatus('Load failed', 'error');
-    }
+/** Select the next or previous issue, in whichever task it is. */
+async function visitIssue(direction) {
+    const { issues, issueCursor } = getState();
+    if (!issues.length) return;
+    const start = issueCursor < 0 && direction < 0 ? 0 : issueCursor;
+    const cursor = (start + direction + issues.length) % issues.length;
+    const { task_id: taskId, url } = issues[cursor];
+    setState({ issueCursor: cursor });
+    if (taskId !== getState().selectedTaskId) await selectTask(taskId);
+    await selectUrl(url);
 }
 
-async function onRefresh() {
-    const s = getState();
-    if (!s.agentPath) return;
-    try {
-        showStatus('Refreshing & scanning...', 'warning');
-        setState({ contentVersion: s.contentVersion + 1 });
-        const result = await api.loadCache(s.agentPath);
-        refreshAfterLoad(result);
-        toast('Refreshed', 'success');
-    } catch (err) {
-        toast('Refresh failed: ' + err.message, 'error');
-        showStatus('Refresh failed', 'error');
-    }
-}
-
-async function refreshAfterLoad(result) {
-    setState({
-        loaded: true,
-        agentName: result.agent_name || '',
-        agentPath: result.agent_path || '',
-        stats: result.stats || {},
-        taskIssues: result.task_issues || {},
-        issueIndex: result.issue_index || [],
-        issueCursor: -1,
-    });
-    // Fetch task list
-    try {
-        const data = await api.getTasks();
-        setState({ tasks: data.tasks || [] });
-    } catch (err) {
-        console.error('Failed to load tasks:', err);
-    }
-    // A batch capture keeps running when the loaded folder is loaded again (page open, Refresh)
-    try {
-        const batch = await api.getBatchStatus();
-        setState(batch.active
-            ? { batchActive: true, batchTotal: batch.total, batchCompleted: batch.completed }
-            : { batchActive: false, batchTotal: 0, batchCompleted: 0 });
-    } catch (err) {
-        console.error('Failed to get the batch status:', err);
-    }
-    await updateReviewProgress();
-    showStatus('Ready');
-}
-
-async function onMarkReviewed() {
-    const s = getState();
-    if (!s.selectedTaskId || !s.selectedUrl) return;
-    try {
-        const urlData = s.urls.find(u => u.url === s.selectedUrl);
-        const wasReviewed = urlData?.reviewed;
-        await api.setReview(s.selectedTaskId, s.selectedUrl, 'ok');
-        // Update local state
-        const urls = s.urls.map(u => u.url === s.selectedUrl ? { ...u, reviewed: 'ok' } : u);
-        setState({ urls });
-        // Only update issue progress if this URL has issues
-        if (!['ok', 'fixed', 'skip'].includes(wasReviewed) && urlData?.issues?.length > 0) {
-            incrementTaskIssueFixedCount(s.selectedTaskId);
-            await updateReviewProgress();
-        }
-        toast('Marked as reviewed');
-    } catch (err) {
-        toast('Failed: ' + err.message, 'error');
-    }
-}
-
-async function onFlagAsIssue() {
-    const s = getState();
-    if (!s.selectedTaskId || !s.selectedUrl) return;
-    try {
-        await api.flagUrl(s.selectedTaskId, s.selectedUrl);
-        await reloadCurrentTask();
-        await updateReviewProgress();
-        toast('Flagged for recapture; the stored page is kept');
-    } catch (err) {
-        toast('Flag failed: ' + err.message, 'error');
-    }
-}
-
-async function onOpenInBrowser() {
-    const s = getState();
-    if (!s.selectedUrl || !isOpenable(s.selectedUrl)) return;
-    await api.setCaptureTarget(s.selectedTaskId, s.selectedUrl).catch(() => {});
-    window.open(s.selectedUrl, '_blank', 'noopener');  // without window.opener, the page cannot navigate this tab
-    toast('Opened in browser. Use the extension to capture.');
-}
-
-/**
- * Whether `url` may be opened in a browser tab, which only http(s) URLs may.
- *
- * Listed URLs come from the answers under review, and a `javascript:` URL
- * would run in the Cache Manager's origin.  Shows an error toast for any
- * other URL.
- */
-function isOpenable(url) {
-    let protocol = '';
-    try { protocol = new URL(url).protocol; } catch {}
-    if (protocol === 'http:' || protocol === 'https:') return true;
-    toast(`Not opened: only http(s) URLs can be opened (${url.substring(0, 60)})`, 'error');
-    return false;
-}
-
-/** What the cache holds for the selected URL: "the stored page", "the failure record", or null (a pending URL). */
-function storedRecord(s) {
-    const type = s.urls.find(u => u.url === s.selectedUrl)?.content_type;
-    if (type === 'web' || type === 'pdf') return 'the stored page';
-    return type === 'failed' ? 'the failure record' : null;
-}
-
-async function onDeleteUrl() {
-    const s = getState();
-    if (!s.selectedTaskId || !s.selectedUrl) return;
-    const record = storedRecord(s);
-    if (record && !confirm(`Delete ${s.selectedUrl} and ${record}? This cannot be undone.`)) return;
-    try {
-        await api.deleteUrl(s.selectedTaskId, s.selectedUrl);
-        setState({ selectedUrl: null, currentText: null, currentIssues: null });
-        await reloadCurrentTask();
-        toast('URL deleted');
-    } catch (err) {
-        toast('Delete failed: ' + err.message, 'error');
-    }
-}
-
-async function onResetUrl() {
-    const s = getState();
-    if (!s.selectedTaskId || !s.selectedUrl) return;
-    const record = storedRecord(s);
-    if (record && !confirm(`Delete ${record} of ${s.selectedUrl}? The URL stays listed as `
-            + 'not captured yet, and evaluation captures it live until it is captured again.')) return;
-    try {
-        showStatus('Resetting URL...', 'warning');
-        await api.resetUrl(s.selectedTaskId, s.selectedUrl);
-        toast('Reset: the URL is listed as not captured yet', 'success');
-        setState({ contentVersion: s.contentVersion + 1 });
-        await reloadCurrentTask();
-        await updateReviewProgress();
-    } catch (err) {
-        toast('Reset failed: ' + err.message, 'error');
-    }
-}
-
-async function onEditUrl() {
-    const s = getState();
-    if (!s.selectedTaskId || !s.selectedUrl) return;
-    const newUrl = prompt('Edit URL:', s.selectedUrl);
-    if (!newUrl || newUrl === s.selectedUrl) return;
-    try {
-        showStatus('Renaming URL...', 'warning');
-        const result = await api.renameUrl(s.selectedTaskId, s.selectedUrl, newUrl.trim());
-        toast('URL renamed successfully', 'success');
-        setState({ selectedUrl: result.url, contentVersion: s.contentVersion + 1 });
-        await reloadCurrentTask();
-    } catch (err) {
-        toast('Rename failed: ' + err.message, 'error');
-    }
-}
-
-async function onAddUrl() {
+/** Select the next or previous page of the list, or of the adjacent task at its end. */
+async function visitPage(direction) {
     const s = getState();
     if (!s.selectedTaskId) return;
-    const url = prompt('Enter a new URL to add:');
-    if (!url) return;
-    try {
-        showStatus('Adding URL...', 'warning');
-        await api.addUrl(s.selectedTaskId, url.trim());
-        toast('URL added as not captured yet', 'success');
-        setState({ contentVersion: s.contentVersion + 1 });
-        await reloadCurrentTask();
-        await updateReviewProgress();
-        selectUrl(s.selectedTaskId, url.trim());
-    } catch (err) {
-        toast('Add URL failed: ' + err.message, 'error');
-    }
-}
-
-function onUploadMhtml() {
-    $('#mhtml-picker').click();
-}
-
-async function onRecapture() {
-    const s = getState();
-    if (!s.selectedUrl || !isOpenable(s.selectedUrl)) return;
-    await api.setCaptureTarget(s.selectedTaskId, s.selectedUrl).catch(() => {});
-    window.open(s.selectedUrl, '_blank', 'noopener');
-    toast('Page opened. Pass any verification, then use the extension to capture.', 'success');
-}
-
-async function onBatchRecapture() {
-    const s = getState();
-    // Build queue: definite-severity issues only
-    const items = s.issueIndex
-        .filter(i => i.severity === 'definite')
-        .map(i => ({ task_id: i.task_id, url: i.url }));
-
-    if (items.length === 0) {
-        toast('No red (definite-issue) URLs to recapture.', 'error');
+    const shown = filterUrls(s);
+    const current = shown.findIndex((u) => u.url === s.selectedUrl);
+    const next = current < 0 ? (direction > 0 ? 0 : shown.length - 1) : current + direction;
+    if (shown[next]) {
+        await selectUrl(shown[next].url);
         return;
     }
-
-    try {
-        const result = await api.startBatch(items);
-        if (result.total === 0) {
-            toast('All red URLs are already reviewed.', 'success');
-            return;
-        }
-        setState({ batchActive: true, batchTotal: result.total, batchCompleted: 0 });
-        toast(`Batch queued: ${result.total} URLs. Click the extension icon to start.`, 'success');
-    } catch (err) {
-        toast('Batch start failed: ' + err.message, 'error');
-    }
+    const task = s.tasks.findIndex((t) => t.task_id === s.selectedTaskId) + direction;
+    await selectTask(s.tasks[(task + s.tasks.length) % s.tasks.length].task_id);
+    const pages = filterUrls(getState());
+    if (pages.length) await selectUrl(pages.at(direction > 0 ? 0 : -1).url);
 }
 
-/**
- * Stop the queued batch, which the extension may be running or may never run; its URLs not yet captured stay red.
- *
- * The extension's own run ends when it next asks for the batch's status,
- * and a capture it sends for the stopped batch is refused, with nothing
- * stored.  The batch_stopped event updates every open Cache Manager page.
- */
-async function onStopBatch() {
-    if (!confirm('Stop the batch? URLs it has not captured yet stay red.')) return;
-    const button = $('#btn-batch-stop');
-    button.disabled = true;  // one stop request at a time
-    try {
-        await api.stopBatch();
-        setState({ batchActive: false, batchCompleted: 0, batchTotal: 0 });
-    } catch (err) {
-        toast('Stopping the batch failed: ' + err.message, 'error');
-    } finally {
-        button.disabled = false;
-    }
-}
+// ---------------------------------------------------------------- keyboard and file drops
 
-// ============================================================
-// Issue Navigation
-// ============================================================
+const togglePreview = () => setState({ previewMode: getState().previewMode === 'text' ? 'screenshot' : 'text' });
 
-function navigateIssue(direction) {
-    const s = getState();
-    if (!s.issueIndex.length) return;
-    let cursor = s.issueCursor + direction;
-    if (cursor < 0) cursor = s.issueIndex.length - 1;
-    if (cursor >= s.issueIndex.length) cursor = 0;
-    setState({ issueCursor: cursor });
-
-    const entry = s.issueIndex[cursor];
-    if (entry.task_id !== s.selectedTaskId) {
-        selectTask(entry.task_id).then(() => {
-            selectUrl(entry.task_id, entry.url);
-        });
-    } else {
-        selectUrl(entry.task_id, entry.url);
-    }
-}
-
-// ============================================================
-// Keyboard Shortcuts
-// ============================================================
+const SHORTCUTS = {
+    r: onAccept, f: onFlag, d: onDelete, Backspace: onDelete, x: onReset, e: onRename, a: onAdd,
+    o: onRecapture, u: onRecapture,
+    n: () => visitIssue(1), N: () => visitIssue(-1),
+    j: () => visitPage(1), ArrowDown: () => visitPage(1), k: () => visitPage(-1), ArrowUp: () => visitPage(-1),
+    1: () => setState({ previewMode: 'screenshot' }), 2: () => setState({ previewMode: 'text' }),
+    3: () => setState({ previewMode: 'answer' }), ' ': togglePreview,
+    '?': () => showHelp(true), Escape: () => showHelp(false),
+};
+const CTRL_SHORTCUTS = { Enter: onAccept, u: onRecapture, o: onOpenFolder };  // these also work in a text field
 
 function initKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
-        const tag = e.target.tagName;
-        const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-
-        // Ctrl/Cmd shortcuts work even in inputs
-        if (e.ctrlKey || e.metaKey) {
-            if (e.key === 'Enter') { e.preventDefault(); onMarkReviewed(); return; }
-            if (e.key === 'u' || e.key === 'U') { e.preventDefault(); onRecapture(); return; }
-            if (e.key === 'o' || e.key === 'O') { e.preventDefault(); onOpenFolder(); return; }
-        }
-
-        // Don't handle single-key shortcuts when typing in inputs
-        if (inInput) return;
-
-        // Actions
-        if (e.key === 'r') { e.preventDefault(); onMarkReviewed(); return; }
-        if (e.key === 'f') { e.preventDefault(); onFlagAsIssue(); return; }
-        if (e.key === 'd' || e.key === 'Backspace') { e.preventDefault(); onDeleteUrl(); return; }
-        if (e.key === 'x') { e.preventDefault(); onResetUrl(); return; }
-        if (e.key === 'e') { e.preventDefault(); onEditUrl(); return; }
-        if (e.key === 'a') { e.preventDefault(); onAddUrl(); return; }
-        if (e.key === 'o') { e.preventDefault(); onOpenInBrowser(); return; }
-        if (e.key === 'u') { e.preventDefault(); onRecapture(); return; }
-
-        // Issue navigation
-        if (e.key === 'n') { e.preventDefault(); navigateIssue(1); return; }
-        if (e.key === 'N') { e.preventDefault(); navigateIssue(-1); return; }
-
-        // Preview modes
-        if (e.key === '1') { setState({ previewMode: 'screenshot' }); return; }
-        if (e.key === '2') { setState({ previewMode: 'text' }); return; }
-        if (e.key === '3') { setState({ previewMode: 'answer' }); return; }
-        if (e.key === ' ') {
-            e.preventDefault();
-            const s = getState();
-            setState({ previewMode: s.previewMode === 'text' ? 'screenshot' : 'text' });
-            return;
-        }
-
-        // URL list navigation
-        if (e.key === 'ArrowDown' || e.key === 'j') {
-            e.preventDefault();
-            navigateUrlList(1);
-            return;
-        }
-        if (e.key === 'ArrowUp' || e.key === 'k') {
-            e.preventDefault();
-            navigateUrlList(-1);
-            return;
-        }
-    });
-}
-
-function navigateUrlList(direction) {
-    const s = getState();
-    if (!s.selectedTaskId) return;
-
-    // Use filtered URLs to respect active filters (Issues, Todo, etc.)
-    const filtered = filterUrls(s);
-
-    // If no URLs in current task or navigating past boundaries, jump to adjacent task
-    if (!filtered.length) {
-        navigateToAdjacentTask(direction);
-        return;
-    }
-
-    const currentIdx = filtered.findIndex(u => u.url === s.selectedUrl);
-
-    // No URL selected yet — select first or last in current task
-    if (currentIdx < 0) {
-        const url = direction > 0 ? filtered[0].url : filtered[filtered.length - 1].url;
-        selectUrl(s.selectedTaskId, url);
-        return;
-    }
-
-    let nextIdx = currentIdx + direction;
-
-    if (nextIdx < 0 || nextIdx >= filtered.length) {
-        // Past the boundary — jump to next/previous task
-        navigateToAdjacentTask(direction);
-        return;
-    }
-
-    selectUrl(s.selectedTaskId, filtered[nextIdx].url);
-}
-
-function navigateToAdjacentTask(direction) {
-    const s = getState();
-    if (!s.tasks.length) return;
-    const taskIdx = s.tasks.findIndex(t => t.task_id === s.selectedTaskId);
-    if (taskIdx < 0) return;
-
-    let nextTaskIdx = taskIdx + direction;
-    if (nextTaskIdx < 0) nextTaskIdx = s.tasks.length - 1;
-    if (nextTaskIdx >= s.tasks.length) nextTaskIdx = 0;
-
-    const nextTask = s.tasks[nextTaskIdx];
-    selectTask(nextTask.task_id).then(() => {
-        const filtered = filterUrls(getState());
-        if (filtered.length > 0) {
-            // Down → select first URL; Up → select last URL
-            const url = direction > 0 ? filtered[0].url : filtered[filtered.length - 1].url;
-            selectUrl(nextTask.task_id, url);
-        }
-    });
-}
-
-// ============================================================
-// SSE (real-time updates from extension captures)
-// ============================================================
-
-function initSSE() {
-    api.subscribeEvents((data) => {
-        if (data.type === 'capture_complete') {
-            const s = getState();
-            if (data.warning) {
-                toast(`Captured ${data.url?.substring(0, 60)}, but ${data.warning}.`, 'warning');
-            } else if (!s.batchActive) {
-                toast(`Captured: ${data.url?.substring(0, 60)}...`, 'success');
-            }
-            setState({ contentVersion: s.contentVersion + 1 });
-            reloadCurrentTask();
-            updateReviewProgress();
-        }
-        if (data.type === 'batch_progress') {
-            setState({ batchActive: true, batchTotal: data.total, batchCompleted: data.completed });
-        }
-        if (data.type === 'batch_complete') {
-            setState({ batchActive: false, batchCompleted: 0, batchTotal: 0 });
-            toast(`Batch complete! ${data.completed}/${data.total} URLs captured.`, 'success');
-            reloadCurrentTask();
-            updateReviewProgress();
-        }
-        if (data.type === 'batch_stopped') {
-            setState({ batchActive: false, batchCompleted: 0, batchTotal: 0 });
-            toast('Batch stopped.');
-        }
-        if (data.type === 'batch_captcha') {
-            toast(`CAPTCHA detected (${data.captcha_type}) — switch to the browser tab to solve it.`, 'warning');
-        }
-        if (data.type === 'batch_started') {
-            setState({ batchActive: true, batchTotal: data.total, batchCompleted: 0 });
-        }
-    });
-}
-
-// ============================================================
-// Drag & Drop MHTML
-// ============================================================
-
-function initDragDrop() {
-    const preview = $('#preview-panel');
-    preview.addEventListener('dragover', (e) => {
+        const ctrl = e.ctrlKey || e.metaKey;
+        if (!ctrl && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) && e.key !== 'Escape') return;
+        const action = (ctrl ? CTRL_SHORTCUTS : SHORTCUTS)[e.key];
+        const helpShown = $('#shortcuts-modal').style.display !== 'none';
+        if (!action || e.altKey || (helpShown && e.key !== 'Escape')) return;
         e.preventDefault();
-        preview.classList.add('drop-target');
+        action();
     });
-    preview.addEventListener('dragleave', (e) => {
-        // Only remove if actually leaving the panel (not entering a child)
-        if (!preview.contains(e.relatedTarget)) {
-            preview.classList.remove('drop-target');
-        }
-    });
-    preview.addEventListener('drop', async (e) => {
-        e.preventDefault();
-        preview.classList.remove('drop-target');
-        const s = getState();
-        if (!s.selectedTaskId || !s.selectedUrl) {
-            toast('Select a URL first, then drop a file', 'error');
-            return;
-        }
-        const files = [...(e.dataTransfer?.files || [])];
-        const mhtml = files.find(f => /\.(mhtml|mht)$/i.test(f.name));
-        const pdf = files.find(f => /\.pdf$/i.test(f.name));
-        if (pdf) {
-            try {
-                showStatus('Uploading PDF...', 'warning');
-                await api.uploadPdf(s.selectedTaskId, s.selectedUrl, pdf);
-                toast('PDF uploaded — content type switched to PDF', 'success');
-                setState({ contentVersion: s.contentVersion + 1 });
-                await reloadCurrentTask();
-                await updateReviewProgress();
-            } catch (err) {
-                toast('PDF upload failed: ' + err.message, 'error');
-            }
-        } else if (mhtml) {
-            try {
-                showStatus('Uploading MHTML...', 'warning');
-                await api.uploadMhtml(s.selectedTaskId, s.selectedUrl, mhtml);
-                toast('MHTML uploaded successfully', 'success');
-                await reloadCurrentTask();
-            } catch (err) {
-                toast('MHTML upload failed: ' + err.message, 'error');
-            }
-        } else {
-            toast('Please drop a .pdf, .mhtml, or .mht file', 'error');
-        }
-    });
+    $('#btn-shortcuts-help').addEventListener('click', () => showHelp(true));
+    $('#shortcuts-close').addEventListener('click', () => showHelp(false));
+    $('#shortcuts-modal').addEventListener('click', (e) => { if (e.target.id === 'shortcuts-modal') showHelp(false); });
 }
 
-// Re-export for backward compatibility if needed
-export { selectTask, selectUrl, showStatus, toast, $ };
+function showHelp(shown) {
+    $('#shortcuts-modal').style.display = shown ? '' : 'none';
+}
+
+function initFileDrop() {
+    const panel = $('#preview-panel');
+    panel.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        panel.classList.add('drop-target');
+    });
+    panel.addEventListener('dragleave', (e) => {
+        if (!panel.contains(e.relatedTarget)) panel.classList.remove('drop-target');
+    });
+    panel.addEventListener('drop', (e) => {
+        e.preventDefault();
+        panel.classList.remove('drop-target');
+        if (e.dataTransfer.files[0]) onUpload(e.dataTransfer.files[0]);
+    });
+}

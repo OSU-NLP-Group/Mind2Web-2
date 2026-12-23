@@ -40,7 +40,7 @@ tests/                       # Test suite (`uv run pytest`); needs no API keys
 
 ### Evaluation Pipeline
 1. **Agent produces answers** as markdown files with URL citations in `answers/<agent>/<task>/answer_*.md`
-2. **Webpages are cached** (text + screenshots, or PDFs) by `mind2web2 cache` (`mind2web2/crawl.py`) to ensure reproducibility. URLs whose capture fails are recorded in the task's `failures.json`; evaluation treats them as unavailable and does not capture them again. `mind2web2 cache --retry-failed` crawls them again (every failure record, including those evaluation wrote for URLs it captured live), and the Cache Manager lists each one as an issue for a person to capture
+2. **Webpages are cached** (text + screenshots, or PDFs) by `mind2web2 cache` (`mind2web2/crawl.py`) to ensure reproducibility. A page whose capture failed is recorded as failed, and evaluation treats it as unavailable. `mind2web2 cache --retry-failed` tries it again, and in the Cache Manager a person can capture it
 3. **Evaluation scripts** (one per task) define `async def evaluate_answer(...)` that builds a verification tree; `mind2web2 evaluate` runs them
 4. **The judge agent** extracts claims from answers, then verifies each claim against source URLs using LLM calls
 5. **Metrics** (`mind2web2 metrics`) aggregate the per-answer scores into the leaderboard metrics
@@ -103,5 +103,5 @@ uv run mind2web2 metrics example --task-list <split.csv> --num-runs 3
 - Eval scripts are per-task Python files released in the gated Hugging Face dataset (`evaluation_scripts/<YYYY_MM_DD>/`). This repo ships only the dev set (`eval_scripts/dev_set/`); never commit test-set scripts, task names, or their contents here. Changes to them go to the Hugging Face dataset as pull requests.
 - The judge is `gpt-6.1-terra` (`DEFAULT_JUDGE_MODEL` in `llm_client/judge.py`, or `mind2web2 evaluate --judge-model`); the paper used `o4-mini`, which OpenAI has shut down. Every request goes to the configured judge, and each result records the judge and its token usage.
 - What a run costs depends on the prompt cache, and so on the order of a prompt's parts. Read `mind2web2/llm_client/CLAUDE.md` before changing a prompt.
-- Cache lookups accept surface variants of a stored URL (scheme, `www.`, UTM parameters, encoding, trailing slash); the rules are in `CacheFileSys.lookup()` and `url_tools.normalize_url_simple()`. Cache writes are on disk as soon as `put_web` / `put_pdf` / `remove` return.
+- A URL is written in many ways, so pages are identified by `url_tools.page_key(url)`. Do not compare URLs as strings, or add another rule for when two are the same page.
 - Only the answer may lower a score. A judge outage (`JudgeError`), a failure of the environment (`HarnessError`), or an unexpected error leaves the answer unscored, to be evaluated again on the next run. Only `JudgeContentError`, which one request's content causes, fails the check that made the request.

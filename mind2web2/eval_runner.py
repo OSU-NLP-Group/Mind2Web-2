@@ -168,8 +168,8 @@ def _judge_model(client) -> str:
     return judge.model if judge is not None else DEFAULT_JUDGE_MODEL
 
 
-def _reusable_result(result_file: Path, answer_path: Path, client,
-                     script_sha256: str) -> tuple[Optional[Dict], str]:
+def _reusable_result(result_file: Path, answer_path: Path, client, script_sha256: str,
+                     cache: CacheFileSys) -> tuple[Optional[Dict], str]:
     """Return ``(result, "")`` if ``result_file`` scored the current answer under the current settings.
 
     Otherwise return ``(None, reason)``.  The result must record the SHA-256 of
@@ -181,7 +181,9 @@ def _reusable_result(result_file: Path, answer_path: Path, client,
     result saved by :func:`_eval_one_answer` does; a result that does not
     record ``eval_date`` counts as made without it.  Settings that an eval
     script passes itself are part of the script, so its SHA-256 covers them.
-    Changes to the task's cached pages are not detected.
+    And no page that the evaluation used may have been captured again since, or
+    be listed in ``cache`` as one to capture again; pages that are no longer in
+    ``cache`` do not count.
     """
     try:
         result = json.loads(result_file.read_text(encoding="utf-8"))
@@ -204,6 +206,10 @@ def _reusable_result(result_file: Path, answer_path: Path, client,
     if result.get("eval_date") != results.eval_date():
         return None, (f"its latest result was produced with {results.EVAL_DATE_VARIABLE}={result.get('eval_date')}, "
                       f"not {results.eval_date()}")
+    for page, version in result.get("pages", {}).items():
+        entry = cache.lookup(page) or cache.entry(page)
+        if entry is not None and entry.version != version:
+            return None, f"{entry.url} has been captured again, or is to be, since its latest result"
     return result, ""
 
 
@@ -248,11 +254,10 @@ async def evaluate_task(
     the same answer file with the same judge configuration, eval script,
     default :class:`EvaluatorConfig` settings,
     :data:`mind2web2.results.SCORING_VERSION`, and
-    :data:`mind2web2.results.EVAL_DATE_VARIABLE`, unless ``overwrite``.
-    Changes to the task's cached pages, such as pages recaptured in the Cache
-    Manager, are not detected; evaluate with ``overwrite`` after changing them.
-    Before an answer is evaluated, its earlier results move to
-    ``results/superseded/``.
+    :data:`mind2web2.results.EVAL_DATE_VARIABLE`, and no page that it used has
+    been captured again since, for example in the Cache Manager; with
+    ``overwrite``, it never is.  Before an answer is evaluated, its earlier
+    results move to ``results/superseded/``.
 
     ``answer_slots`` bounds the answers evaluated at once (by default
     :data:`DEFAULT_MAX_CONCURRENT_ANSWERS`), and ``webpage_semaphore`` the pages
@@ -286,9 +291,7 @@ async def evaluate_task(
     try:
         eval_fn = load_eval_script(script_path)
         script_sha256 = hashlib.sha256(Path(script_path).read_bytes()).hexdigest()
-        cache_root = Path(cache_dir) / agent_name
-        cache_root.mkdir(parents=True, exist_ok=True)
-        cache = CacheFileSys(task_dir=str(cache_root / task_id))
+        cache = CacheFileSys(Path(cache_dir) / agent_name / task_id)
     except Exception as exc:
         log.error(f"{task_id}: its eval script or page cache cannot be loaded: {type(exc).__name__}: {exc}",
                   exc_info=exc, extra={"task_id": task_id})
@@ -335,7 +338,7 @@ async def evaluate_task(
         result_dir = answer_folder / "results"
         latest = results.latest_result_file(result_dir)
         if latest and not overwrite:
-            result, reason = _reusable_result(latest, answer_path, client, script_sha256)
+            result, reason = _reusable_result(latest, answer_path, client, script_sha256, cache)
             if result is not None:
                 copy_answer()
                 log.debug(f"{name}: {float(result['final_score']):.3f} (earlier result reused)",

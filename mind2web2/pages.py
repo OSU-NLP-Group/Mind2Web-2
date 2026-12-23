@@ -1,11 +1,11 @@
 """The pages that checks and extractions read, as the judge sees them.
 
 A :class:`PageLoader` serves the pages of one answer from the task's cache
-(:class:`~mind2web2.utils.cache_filesys.CacheFileSys`).  A URL that the cache
-does not know yet is captured live and stored first, and one whose capture
-failed is unavailable.  A page's text is cut to a maximum length, and its
-screenshots are scaled down and split into parts that the judge reads at full
-scale (:class:`~mind2web2.config.EvaluatorConfig`).
+(:class:`~mind2web2.utils.cache_filesys.CacheFileSys`).  A page that is not in
+the cache yet is captured live and stored first, and one whose capture failed is
+unavailable.  A page's text is cut to a maximum length, and its screenshots are
+scaled down and split into parts that the judge reads at full scale
+(:class:`~mind2web2.config.EvaluatorConfig`).
 
 Live captures of a whole run share one browser: see :func:`shared_browser`.
 """
@@ -19,17 +19,17 @@ from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import AsyncIterator, Iterator, List, Optional
-from urllib.parse import urlsplit
+from typing import AsyncIterator, Dict, Iterator, List, Optional
 
 from PIL import Image
 
-from .api_tools.tool_pdf import MAX_IMAGE_PAGES, download_pdf, is_pdf, pdf_pages
+from .api_tools.tool_pdf import MAX_IMAGE_PAGES, pdf_pages
 from .config import EvaluatorConfig
+from .crawl import capture_page
 from .llm_client.judge import JudgeError, JudgeUsage
-from .utils.cache_filesys import CacheFileSys
-from .utils.misc import normalize_url_markdown
+from .utils.cache_filesys import CacheFileSys, Entry
 from .utils.page_info_retrieval import BatchBrowserManager
+from .utils.url_tools import page_key, web_url
 
 TRUNCATION_MARKER = "\n… [CONTENT TRUNCATED]"
 
@@ -67,6 +67,9 @@ class PageLoader:
 
     :meth:`load` returns ``None`` for a page that is unavailable.  The last few
     pages loaded are kept, since scripts check several claims against one page.
+    ``versions`` tells which capture of each page the evaluation used
+    (:attr:`Entry.version <mind2web2.utils.cache_filesys.Entry.version>`, by
+    page key).
 
     A failure of the environment raises :class:`HarnessError`, is logged, and is
     counted in ``usage.harness_failures``; after one, later loads raise it at
@@ -87,6 +90,7 @@ class PageLoader:
         browser = browser or _shared_browser.get()
         self._owns_browser = browser is None
         self.browser = browser or _new_browser()
+        self.versions: Dict[str, str] = {}
         self._pages: OrderedDict[str, Page] = OrderedDict()
         self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -96,23 +100,25 @@ class PageLoader:
             await self.browser.stop()
 
     async def load(self, url: str) -> Optional[Page]:
-        """The page at ``url``, or ``None`` if it is unavailable: its capture failed, or ``url`` cannot be parsed.
+        """The page at ``url``, or ``None`` if it is unavailable: its capture failed, or ``url`` is no web page's URL.
 
         A failed capture is not repeated, also when it happened during the
         crawl or an earlier evaluation, so that an answer's result does not
         depend on when it is evaluated.
         """
-        if not url:  # the script found no URL where it expected one
-            self.logger.warning("A page is unavailable: its URL is empty")
-            return None
         if self.usage.harness_failures:
             raise HarnessError("An earlier page load for this answer failed because of the evaluation "
                                "environment; no further pages are loaded for it")
-        url = normalize_url_markdown(url)
-        async with self._locks[url]:  # concurrent checks of one page capture and prepare it once
-            if url in self._pages:
-                self._pages.move_to_end(url)
-                return self._pages[url]
+        try:
+            url = web_url(url)
+        except ValueError as exc:
+            self.logger.warning(f"A page is unavailable: {exc}")
+            return None
+        key = page_key(url)
+        async with self._locks[key]:  # concurrent checks of one page capture and prepare it once
+            if key in self._pages:
+                self._pages.move_to_end(key)
+                return self._pages[key]
             try:
                 page = await self._load(url)
             except Exception as exc:
@@ -121,51 +127,30 @@ class PageLoader:
                 self.logger.error(f"{error}; the answer will not be scored", exc_info=exc)
                 raise HarnessError(error) from exc
             if page is not None:
-                self._pages[url] = page
+                self._pages[key] = page
                 while len(self._pages) > self.KEPT_PAGES:
                     self._pages.popitem(last=False)
             return page
 
     async def _load(self, url: str) -> Optional[Page]:
-        try:
-            urlsplit(url)
-        except ValueError as exc:
-            self.logger.warning(f"{url} is unavailable: it cannot be parsed ({exc})")
-            return None
-        content_type = self.cache.has(url)
-        if content_type is None:
-            if (failure := self.cache.failure(url)) is not None:
-                self.logger.warning(f"{url} is unavailable: its capture failed ({failure['reason']})")
-                return None
+        entry = self.cache.lookup(url)
+        if entry is None:
             self.logger.warning(f"{url} is not in the cache; capturing it live")
-            if not await self._capture(url):
-                return None
-            content_type = self.cache.has(url)
+            async with self.semaphore:
+                entry = await capture_page([url], self.cache, self.browser, self.logger)
+        self.versions[page_key(url)] = entry.version
+        if not entry.stored:
+            self.logger.warning(f"{url} is unavailable: its capture failed ({entry.reason})")
+            return None
         # Reading and re-encoding images in the event loop would stall concurrent evaluations
-        page = await asyncio.to_thread(self._read_pdf if content_type == "pdf" else self._read_web, url)
+        page = await asyncio.to_thread(self._read_pdf if entry.type == "pdf" else self._read_web, url, entry)
         if page is not None:
             self.logger.debug(f"Loaded {url}: {len(page.text)} characters of text, {len(page.images)} images")
         return page
 
-    async def _capture(self, url: str) -> bool:
-        """Fetch ``url`` and store what it serves, a PDF or a web page, or the reason why that failed."""
-        async with self.semaphore:
-            if await is_pdf(url):
-                if (downloaded := await download_pdf(url)) is not None:
-                    await asyncio.to_thread(self.cache.put_pdf, url, *downloaded)
-                    return True
-                self.logger.debug(f"{url} did not return a PDF; loading it in the browser")
-            # A page that fails to load is reported in the Capture; an exception means that the browser failed
-            capture = await self.browser.capture(url, self.logger)
-        if not capture.ok:
-            self.logger.warning(f"Could not capture {url}: {capture.error}")
-            await asyncio.to_thread(self.cache.record_failure, url, capture.error, blocked=capture.blocked)
-            return False
-        await asyncio.to_thread(self.cache.put_web, url, capture.text, capture.screenshot_b64, capture.final_url)
-        return True
-
-    def _read_web(self, url: str) -> Page:
-        text, screenshot = self.cache.get_web(url)
+    def _read_web(self, url: str, entry: Entry) -> Page:
+        text = self.cache.text(entry)
+        screenshot = self.cache.screenshot(entry)
         try:
             with Image.open(io.BytesIO(screenshot)) as image:
                 images = self._encode(image.convert("RGB"))
@@ -174,8 +159,8 @@ class PageLoader:
             images = []
         return Page(url, truncate(text, self.config.max_text_bytes), tuple(images), split=len(images) > 1)
 
-    def _read_pdf(self, url: str) -> Optional[Page]:
-        data = self.cache.get_pdf(url)
+    def _read_pdf(self, url: str, entry: Entry) -> Optional[Page]:
+        data = self.cache.pdf(entry)
         budget = self.config.max_text_bytes
         texts: List[str] = []
         images: List[str] = []
