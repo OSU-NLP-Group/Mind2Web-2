@@ -32,9 +32,7 @@ from . import _common
 from ..crawl import OUTCOMES, TaskCrawl, cache_answers
 from ..submission import list_answer_files
 from ..utils.logging_setup import close_run_logging, configure_run_logging
-from ..utils.page_info_retrieval import BatchBrowserManager
-
-INSTALL_BROWSER = "uv run patchright install --no-shell chromium"
+from ..utils.page_info_retrieval import BatchBrowserManager, BrowserNotInstalled
 
 
 def register(subparsers) -> None:
@@ -81,8 +79,11 @@ def run(args: argparse.Namespace) -> int:
         if len(task_ids) < len(tasks):
             print(f"Skipping {len(tasks) - len(task_ids)} tasks that have no answer_<k>.md files.")
         reports = asyncio.run(_crawl(args, task_ids, logging.getLogger("mind2web2.crawl")))
+    except BrowserNotInstalled as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except PlaywrightError as exc:
-        print(f"The browser cannot be started. If it is not installed, run: {INSTALL_BROWSER}\n\n{exc}", file=sys.stderr)
+        print(f"The browser cannot be started: {exc}", file=sys.stderr)
         return 1
     finally:
         close_run_logging()

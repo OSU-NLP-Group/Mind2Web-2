@@ -231,16 +231,23 @@ def _retry_after(exc: BaseException) -> float | None:
 def _sdk_client(provider: str, base_url: str | None) -> openai.AsyncOpenAI:
     # The SDK's own retries are disabled: LLMClient retries within its time budget instead.
     if provider == "openai":
+        _require_variables("OPENAI_API_KEY")
         return openai.AsyncOpenAI(base_url=base_url, max_retries=0)
     if base_url is not None:
         raise ValueError("A base URL applies only to the openai provider; Azure OpenAI takes its endpoint from "
                          "AZURE_OPENAI_ENDPOINT_URL")
+    _require_variables("AZURE_OPENAI_ENDPOINT_URL", "AZURE_OPENAI_API_VERSION")
     return openai.AsyncAzureOpenAI(
         api_key=os.getenv("AZURE_OPENAI_API_KEY"),
         azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT_URL"),
         api_version=os.getenv("AZURE_OPENAI_API_VERSION"),
         max_retries=0,
     )
+
+
+def _require_variables(*names: str) -> None:
+    if missing := [name for name in names if not os.getenv(name)]:
+        raise ValueError(f"environment variable not set: {', '.join(missing)}")
 
 
 def _rejects_cache_fields(exc: BaseException) -> bool:

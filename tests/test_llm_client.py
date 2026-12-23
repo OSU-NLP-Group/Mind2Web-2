@@ -332,6 +332,17 @@ def test_failures_of_the_judges_configuration_or_account_are_not_content_rejecti
     assert type(raised.value) is JudgeError
 
 
+@pytest.mark.parametrize("provider, missing", [
+    ("openai", "OPENAI_API_KEY"),
+    ("azure_openai", "AZURE_OPENAI_ENDPOINT_URL, AZURE_OPENAI_API_VERSION"),
+])
+def test_missing_environment_variables_are_named(provider, missing, monkeypatch):
+    for name in missing.split(", "):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ValueError, match=f"not set: {missing}$"):
+        LLMClient(provider)
+
+
 def test_unknown_provider_is_rejected():
     with pytest.raises(ValueError, match="not supported"):
         LLMClient("bedrock_anthropic")

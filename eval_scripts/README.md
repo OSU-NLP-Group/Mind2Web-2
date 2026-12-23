@@ -1,1 +1,1 @@
-Please download the latest full evaluation script from [😊 Dataset (Tasks) and Evaluation Scripts (Judge Agents)](https://huggingface.co/datasets/osunlp/Mind2Web-2)
+`dev_set/` has the eval scripts of the public dev set. Those of all tasks are in the gated [Hugging Face dataset](https://huggingface.co/datasets/osunlp/Mind2Web-2); the [README](../README.md#1-collect-answers) shows how to download them.
