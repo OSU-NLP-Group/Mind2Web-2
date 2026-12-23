@@ -13,7 +13,7 @@
             <button id="btn-open" class="toolbar-btn" title="Open cache folder (Ctrl+O)">
                 <span class="icon">&#128193;</span> Open
             </button>
-            <button id="btn-refresh" class="toolbar-btn" title="Refresh &amp; scan" disabled>
+            <button id="btn-refresh" class="toolbar-btn" title="Load the folder again, with tasks cached since" disabled>
                 <span class="icon">&#8635;</span> Refresh
             </button>
             <div class="toolbar-sep"></div>
@@ -25,11 +25,11 @@
             </button>
             <span id="issue-counter" class="toolbar-info"></span>
             <div class="toolbar-sep"></div>
-            <button id="btn-batch" class="toolbar-btn" title="Queue every unreviewed red URL that is not a stored PDF for the extension's batch capture" disabled>
+            <button id="btn-batch" class="toolbar-btn" title="Queue every red page that nobody has reviewed, for the extension to capture" disabled>
                 Batch Recapture
             </button>
             <span id="batch-status" class="toolbar-info"></span>
-            <button id="btn-batch-stop" class="toolbar-btn" title="Stop the queued batch; the URLs it has not captured stay red" style="display:none">
+            <button id="btn-batch-stop" class="toolbar-btn" title="Stop the batch; the pages it has not captured stay red" style="display:none">
                 Stop batch
             </button>
             <div class="toolbar-sep"></div>
@@ -83,24 +83,21 @@
             </div>
             <div id="url-list" class="item-list"></div>
             <div class="panel-footer" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-                <button id="btn-mark-reviewed" class="action-btn" disabled title="Mark reviewed (r)">
+                <button id="btn-mark-reviewed" class="action-btn" disabled title="Accept the page as it is (r)">
                     &#10003; Reviewed
                 </button>
-                <button id="btn-open-browser" class="action-btn" disabled title="Open in browser (o)">
-                    &#8599; Open
-                </button>
-                <button id="btn-flag-issue" class="action-btn" disabled title="Flag for recapture (f)">
+                <button id="btn-flag-issue" class="action-btn" disabled title="Mark the page to be captured again (f)">
                     &#9873; Flag
                 </button>
-                <button id="btn-reset-url" class="action-btn" disabled title="Delete the stored page; the URL is listed as not captured yet (x)">
+                <button id="btn-reset-url" class="action-btn" disabled title="Delete what is stored; the page stays listed as not captured (x)">
                     &#8634; Reset
                 </button>
-                <button id="btn-edit-url" class="action-btn" disabled title="Edit URL link (e)">
+                <button id="btn-edit-url" class="action-btn" disabled title="Change the page's URL (e)">
                     &#9998; Edit
                 </button>
                 <span style="flex:1"></span>
-                <button id="btn-add-url" class="action-btn" disabled title="Add new URL (a)">+ Add URL</button>
-                <button id="btn-delete-url" class="action-btn danger" disabled title="Delete URL (d)">Delete</button>
+                <button id="btn-add-url" class="action-btn" disabled title="Add a page that the crawl missed (a)">+ Add URL</button>
+                <button id="btn-delete-url" class="action-btn danger" disabled title="Delete the page and what is stored for it (d)">Delete</button>
             </div>
             <div id="url-stats" class="panel-footer">Select a task</div>
         </section>
@@ -150,13 +147,10 @@
             <div class="panel-footer">
                 <span id="preview-status" class="status-text">Ready</span>
                 <span style="flex:1"></span>
-                <button id="btn-upload-pdf" class="action-btn" disabled title="Upload PDF to replace content">
-                    Upload PDF
+                <button id="btn-upload" class="action-btn" disabled title="Store a PDF, or a page saved as MHTML (or drop the file here)">
+                    Upload PDF / MHTML
                 </button>
-                <button id="btn-upload-mhtml" class="action-btn" disabled title="Upload MHTML file">
-                    Upload MHTML
-                </button>
-                <button id="btn-recapture" class="action-btn primary" disabled title="Open in browser for recapture (u)">
+                <button id="btn-recapture" class="action-btn primary" disabled title="Open the page in a new tab, to capture it with the extension (u)">
                     Recapture Live
                 </button>
             </div>
@@ -174,122 +168,89 @@
                 <div class="guide-columns">
                     <!-- Left column: Guide -->
                     <div class="guide-col">
-                        <h4 class="guide-section-title">Getting Started</h4>
+                        <h4 class="guide-section-title">Reviewing</h4>
                         <ol class="guide-steps">
-                            <li>Start the server: <code>uv run python3 cache_manager_web/run.py &lt;agent&gt;</code></li>
-                            <li>The web UI opens automatically. Select a task from the left panel.</li>
-                            <li>Browse URLs &mdash; red = definite issue, yellow = possible issue, green = reviewed.</li>
-                            <li>Use <kbd>j</kbd>/<kbd>k</kbd> to navigate URLs, <kbd>Space</kbd> to toggle screenshot/text.</li>
+                            <li>Press <kbd>n</kbd> to go through the issues, and <kbd>Space</kbd> to switch between a page's screenshot and text.</li>
+                            <li>A yellow page is only suspicious: looking at it marks it as reviewed. If something is wrong with a page, press <kbd>f</kbd> to flag it.</li>
+                            <li>Red pages have to be captured again (or accepted with <kbd>r</kbd>): all at once with <strong>Batch Recapture</strong>, or one by one with <strong>Recapture Live</strong>.</li>
+                            <li>Pages captured by a batch are blue: look at each, and press <kbd>r</kbd> if it is right.</li>
                         </ol>
 
-                        <h4 class="guide-section-title">Chrome Extension Setup</h4>
+                        <h4 class="guide-section-title">Installing the Chrome extension</h4>
                         <ol class="guide-steps">
-                            <li>Open <code>chrome://extensions</code>, enable Developer mode.</li>
-                            <li>Click "Load unpacked" and select the <code>cache_manager_web/extension/</code> folder.</li>
-                            <li>Pin the extension icon for easy access.</li>
-                            <li>If the Cache Manager does not run at <code>http://127.0.0.1:8000</code> (for example, with another <code>--port</code>), open the extension popup, expand <strong>Settings</strong>, and enter the address of this page.</li>
+                            <li>Open <code>chrome://extensions</code> and turn on Developer mode.</li>
+                            <li>Click <strong>Load unpacked</strong>, select the folder <code>cache_manager_web/extension</code>, and pin the extension's icon.</li>
+                            <li>If this page is not at <code>http://127.0.0.1:8000</code>, enter its address under <strong>Settings</strong> in the extension's popup.</li>
                         </ol>
 
-                        <h4 class="guide-section-title">Fixing a Single URL</h4>
+                        <h4 class="guide-section-title">Capturing one page</h4>
                         <ol class="guide-steps">
-                            <li>Select the red URL in the list.</li>
-                            <li>Click <strong>Recapture Live</strong> (or <kbd>Ctrl+U</kbd>) &mdash; the page opens in a new tab.</li>
-                            <li>If there's a CAPTCHA or login, solve it manually in the browser.</li>
-                            <li>Click the extension icon &rarr; <strong>Capture This Page</strong> (or press <kbd>Alt+Shift+C</kbd> in that tab).</li>
-                            <li>The UI updates automatically via SSE. The URL turns green, unless the captured page has no text.</li>
+                            <li>Select the page and click <strong>Recapture Live</strong>, which opens it in a new tab.</li>
+                            <li>Solve a CAPTCHA or log in if the site asks for it.</li>
+                            <li>Press <kbd>Alt+Shift+C</kbd> in that tab, or click the extension's icon and <strong>Capture This Page</strong>.</li>
                         </ol>
-                        <ul class="guide-list"><li>The capture is stored for the URL selected here, so keep that URL selected until you capture. A tab of another site than the selected URL is refused (the popup offers <strong>Capture anyway</strong> for a site that redirected elsewhere), and so is this page itself.</li></ul>
+                        <ul class="guide-list"><li>The capture is stored for the page selected here. The extension refuses a tab of another site; if the site redirected there, its popup offers <strong>Capture anyway</strong>.</li></ul>
 
-                        <h4 class="guide-section-title">Batch Recapture</h4>
+                        <h4 class="guide-section-title">Capturing all red pages</h4>
                         <ol class="guide-steps">
-                            <li>Click <strong>Batch Recapture</strong> in the toolbar (queues every unreviewed red URL that is not a stored PDF).</li>
-                            <li>Click the extension icon &rarr; <strong>Start Batch (auto)</strong> or <strong>Start Batch (pause on CAPTCHA)</strong>.</li>
-                            <li>The extension opens each URL, waits for load, captures, and advances automatically.</li>
-                            <li>If a CAPTCHA is detected, the auto mode captures the page anyway and moves on; the pause mode waits until you solve it in the batch tab (or press <kbd>Alt+Shift+C</kbd> there once it is solved), then captures and continues.</li>
-                            <li>After batch completes, recaptured URLs show as blue (needs human review); press <kbd>r</kbd> to confirm each.</li>
-                            <li><strong>Stop batch</strong> in the toolbar ends a queued batch, whether or not the extension is running it.</li>
+                            <li>Click <strong>Batch Recapture</strong>, then the extension's icon and one of the two <strong>Start Batch</strong> buttons.</li>
+                            <li>The extension opens one page after another in a tab of its own and captures it. At a CAPTCHA, it either goes on or waits until you have solved it, depending on the button.</li>
                         </ol>
 
-                        <h4 class="guide-section-title">URL Management</h4>
+                        <h4 class="guide-section-title">Editing the list</h4>
                         <ul class="guide-list">
-                            <li><strong>Flag</strong> &mdash; mark a URL for recapture (red). The stored page stays, and evaluation keeps using it, until a capture replaces it.</li>
-                            <li><strong>Reset</strong> &mdash; delete the stored page (or the failed capture); the URL is listed as not captured yet (red), and evaluation captures it live until it is captured again.</li>
-                            <li><strong>Edit</strong> &mdash; change the URL link (a stored page moves to the new URL; otherwise the new URL is not captured yet).</li>
-                            <li><strong>Add URL</strong> &mdash; add a URL the crawl missed; it is listed as not captured yet until you capture it or upload a file.</li>
-                            <li><strong>Delete</strong> &mdash; permanently remove a URL: its stored page, failed capture, and flag.</li>
-                            <li><strong>Upload PDF / MHTML</strong> &mdash; manually replace content by file upload or drag-and-drop.</li>
+                            <li><strong>Flag</strong>: capture the page again. Evaluation uses what is stored until then.</li>
+                            <li><strong>Reset</strong>: delete what is stored. The page stays listed as not captured, and evaluation captures it live if it needs it.</li>
+                            <li><strong>Edit</strong>: change the URL. What is stored moves with it.</li>
+                            <li><strong>Add URL</strong>: list a page that the crawl missed, as not captured.</li>
+                            <li><strong>Delete</strong>: remove the page and what is stored for it.</li>
+                            <li><strong>Upload</strong>: store a PDF, or a page saved as MHTML. Dropping the file on the preview does the same.</li>
                         </ul>
-
-                        <h4 class="guide-section-title">Recommended Workflow</h4>
-                        <ol class="guide-steps">
-                            <li>Load an agent cache and review the issue count.</li>
-                            <li>Use <kbd>n</kbd> to jump through issues. Quick-check screenshot vs text.</li>
-                            <li>For false positives (yellow), just viewing auto-marks as reviewed.</li>
-                            <li>For real issues (red), use <strong>Batch Recapture</strong> to fix them all at once.</li>
-                            <li>After batch, review blue URLs &mdash; press <kbd>r</kbd> to confirm each is fixed.</li>
-                            <li>For stubborn pages (anti-bot, login), use <strong>Recapture Live</strong> one by one.</li>
-                            <li>For PDF pages misrecorded as web, use <strong>Upload PDF</strong> or let the extension auto-detect.</li>
-                        </ol>
                     </div>
 
                     <!-- Right column: Shortcuts -->
                     <div class="guide-col">
-                        <h4 class="guide-section-title">Keyboard Shortcuts</h4>
+                        <h4 class="guide-section-title">Keyboard shortcuts</h4>
                         <table class="shortcuts-table">
                             <tr><th colspan="2">Navigation</th></tr>
-                            <tr><td><kbd>&#8595;</kbd> / <kbd>j</kbd></td><td>Next URL</td></tr>
-                            <tr><td><kbd>&#8593;</kbd> / <kbd>k</kbd></td><td>Previous URL</td></tr>
-                            <tr><td><kbd>n</kbd></td><td>Next issue (cross-task)</td></tr>
-                            <tr><td><kbd>N</kbd></td><td>Previous issue (cross-task)</td></tr>
+                            <tr><td><kbd>j</kbd> / <kbd>&#8595;</kbd></td><td>Next page</td></tr>
+                            <tr><td><kbd>k</kbd> / <kbd>&#8593;</kbd></td><td>Previous page</td></tr>
+                            <tr><td><kbd>n</kbd></td><td>Next issue, in any task</td></tr>
+                            <tr><td><kbd>N</kbd></td><td>Previous issue, in any task</td></tr>
                             <tr><th colspan="2">Preview</th></tr>
-                            <tr><td><kbd>1</kbd></td><td>Screenshot view</td></tr>
-                            <tr><td><kbd>2</kbd></td><td>Text view</td></tr>
-                            <tr><td><kbd>3</kbd></td><td>Answer view</td></tr>
-                            <tr><td><kbd>Space</kbd></td><td>Toggle Screenshot / Text</td></tr>
-                            <tr><td><kbd>Ctrl+Wheel</kbd></td><td>Zoom screenshot</td></tr>
-                            <tr><th colspan="2">Actions</th></tr>
-                            <tr><td><kbd>r</kbd> / <kbd>Ctrl+Enter</kbd></td><td>Mark as reviewed</td></tr>
-                            <tr><td><kbd>f</kbd></td><td>Flag for recapture (red)</td></tr>
-                            <tr><td><kbd>d</kbd> / <kbd>Backspace</kbd></td><td>Delete URL (asks first if a page is stored)</td></tr>
-                            <tr><td><kbd>x</kbd></td><td>Reset: delete the stored page; the URL is not captured yet (asks first)</td></tr>
-                            <tr><td><kbd>e</kbd></td><td>Edit URL link</td></tr>
-                            <tr><td><kbd>a</kbd></td><td>Add new URL</td></tr>
-                            <tr><td><kbd>o</kbd></td><td>Open in browser</td></tr>
-                            <tr><td><kbd>u</kbd> / <kbd>Ctrl+U</kbd></td><td>Recapture live</td></tr>
-                            <tr><td><kbd>Ctrl+O</kbd></td><td>Open cache folder</td></tr>
+                            <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>Screenshot, text, or the task's answers</td></tr>
+                            <tr><td><kbd>Space</kbd></td><td>Switch between screenshot and text</td></tr>
+                            <tr><td><kbd>Ctrl+Wheel</kbd></td><td>Zoom the screenshot</td></tr>
+                            <tr><th colspan="2">The selected page</th></tr>
+                            <tr><td><kbd>r</kbd> / <kbd>Ctrl+Enter</kbd></td><td>Accept as it is</td></tr>
+                            <tr><td><kbd>f</kbd></td><td>Flag, to be captured again</td></tr>
+                            <tr><td><kbd>u</kbd> / <kbd>o</kbd> / <kbd>Ctrl+U</kbd></td><td>Recapture Live: open in a new tab</td></tr>
+                            <tr><td><kbd>x</kbd></td><td>Reset</td></tr>
+                            <tr><td><kbd>e</kbd></td><td>Edit the URL</td></tr>
+                            <tr><td><kbd>d</kbd> / <kbd>Backspace</kbd></td><td>Delete</td></tr>
+                            <tr><th colspan="2">Other</th></tr>
+                            <tr><td><kbd>a</kbd></td><td>Add a URL to the task</td></tr>
+                            <tr><td><kbd>Ctrl+O</kbd></td><td>Open another cache folder</td></tr>
+                            <tr><td><kbd>?</kbd> / <kbd>Esc</kbd></td><td>Show or hide this help</td></tr>
                         </table>
 
-                        <h4 class="guide-section-title" style="margin-top:18px">URL Color Legend</h4>
+                        <h4 class="guide-section-title" style="margin-top:18px">Colors</h4>
                         <table class="shortcuts-table">
-                            <tr><td><span class="legend-dot" style="background:#e74c3c"></span> Red</td><td>Definite issue &mdash; needs recapture</td></tr>
-                            <tr><td><span class="legend-dot" style="background:#f39c12"></span> Yellow</td><td>Possible issue &mdash; check manually</td></tr>
-                            <tr><td><span class="legend-dot" style="background:#2196f3"></span> Blue</td><td>Batch-recaptured &mdash; needs human review</td></tr>
-                            <tr><td><span class="legend-dot" style="background:#27ae60"></span> Green</td><td>Reviewed OK / Fixed</td></tr>
-                            <tr><td><span class="legend-dot" style="background:#555"></span> Grey</td><td>No issues detected</td></tr>
+                            <tr><td><span class="legend-dot" style="background:#e74c3c"></span> Red</td><td>Failed, not captured, flagged, or surely not the page's content</td></tr>
+                            <tr><td><span class="legend-dot" style="background:#f39c12"></span> Yellow</td><td>Its text has suspicious wording</td></tr>
+                            <tr><td><span class="legend-dot" style="background:#2196f3"></span> Blue</td><td>Captured by a batch, not reviewed yet</td></tr>
+                            <tr><td><span class="legend-dot" style="background:#27ae60"></span> Green</td><td>Reviewed, or captured by hand</td></tr>
+                            <tr><td><span class="legend-dot" style="background:#555"></span> Grey</td><td>Not reviewed, no issue found</td></tr>
                         </table>
-
-                        <h4 class="guide-section-title" style="margin-top:18px">Tips</h4>
-                        <ul class="guide-list">
-                            <li>Drag-and-drop <code>.pdf</code> or <code>.mhtml</code> files onto the preview panel to upload.</li>
-                            <li>The extension auto-detects PDF pages and uploads them directly.</li>
-                            <li>Use the <strong>Issues</strong> and <strong>Todo</strong> filters to focus on unresolved URLs.</li>
-                            <li>The Answer view (<kbd>3</kbd>) shows agent answer markdown files for the current task.</li>
-                            <li>After batch recapture, use <kbd>n</kbd> to jump only to remaining issues.</li>
-                        </ul>
                     </div>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- Hidden file inputs -->
-    <input type="file" id="mhtml-picker" accept=".mhtml,.mht" style="display:none">
-    <input type="file" id="pdf-picker" accept=".pdf" style="display:none">
-
-    <!-- Toast notification -->
+    <input type="file" id="file-picker" accept=".pdf,.mhtml,.mht" style="display:none">
     <div id="toast" class="toast"></div>
 
-    <!-- Scripts -->
     <!-- Answers are written by the agents under review: they are rendered with marked and sanitized with DOMPurify -->
     <script src="https://cdn.jsdelivr.net/npm/marked@18.0.14/lib/marked.umd.js"
             integrity="sha384-2vpGtuKqJvFlwJqYnf/wUMuzUfhUnYBt9oay0e2yaFcq0Dh6/aEbQ8YAOeKGzlYo"
@@ -298,27 +259,5 @@
             integrity="sha384-uUMu9JDY09vBzRf9SPcK2VgUj+W/70J6Soc+Dded5P474ElQ63iv9j5N3DE7Kp3N"
             crossorigin="anonymous"></script>
     <script type="module" src="/static/js/main.js"></script>
-    <script>
-        // Keyboard shortcuts modal
-        document.getElementById('btn-shortcuts-help').addEventListener('click', () => {
-            document.getElementById('shortcuts-modal').style.display = '';
-        });
-        document.getElementById('shortcuts-close').addEventListener('click', () => {
-            document.getElementById('shortcuts-modal').style.display = 'none';
-        });
-        document.getElementById('shortcuts-modal').addEventListener('click', (e) => {
-            if (e.target.id === 'shortcuts-modal') {
-                e.target.style.display = 'none';
-            }
-        });
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') {
-                document.getElementById('shortcuts-modal').style.display = 'none';
-            }
-            if (e.key === '?' && !['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)) {
-                document.getElementById('shortcuts-modal').style.display = '';
-            }
-        });
-    </script>
 </body>
 </html>

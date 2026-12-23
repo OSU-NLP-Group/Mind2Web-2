@@ -257,6 +257,7 @@ class Evaluator:
             **self._summary,
             "final_score": score,
             "judge_usage": self.extractor.usage.as_dict(),
+            "pages": self.extractor.pages.versions,
             "eval_breakdown": [{
                 "info": [*self._info["extraction"], *self._info["ground_truth"], *self._info["custom"]]
                         or [{"no_info": "No information recorded"}],

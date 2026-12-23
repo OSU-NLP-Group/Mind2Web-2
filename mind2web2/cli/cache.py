@@ -2,20 +2,19 @@
 
 For each task, the URLs in the task's ``answer_<k>.md`` files are found with a
 regular expression, and every page is stored in
-``<cache-dir>/<agent>/<task_id>/``; see :mod:`mind2web2.crawl`.  Spellings of
-one page are merged across the task's answers, so a page that several answers
-cite is captured once; when its capture fails, its other spellings are tried.
-Spellings that differ in letter case count as different pages.  URLs that are
-already cached are skipped, and so are URLs whose capture failed in an earlier
-crawl unless ``--retry-failed``.  Selected tasks without ``answer_<k>.md``
-files are skipped.  All tasks share one browser with at most ``--max-pages``
-pages open, and at most twice that many URLs (and at least 8) are processed at
-once.  A cited URL that the crawl did not find is captured by ``mind2web2
-evaluate`` when a check needs it.
+``<cache-dir>/<agent>/<task_id>/``; see :mod:`mind2web2.crawl`.  A page that
+several answers cite is captured once, and when that fails, the other
+spellings of its URL are tried.  Pages that are already cached are skipped, and
+so are pages whose capture failed before, unless ``--retry-failed``.  Pages
+that a person added or reset in the Cache Manager (``cache_manager_web/``) are
+captured too.  Selected tasks without ``answer_<k>.md`` files are skipped.  All
+tasks share one browser with at most ``--max-pages`` pages open, and at most
+twice that many pages (and at least 8) are processed at once.  A cited URL that
+the crawl did not find is captured by ``mind2web2 evaluate`` when a check needs
+it.
 
-The command prints one line per task with its URL count and how many URLs
-ended in each outcome.  Failed captures are recorded in the task's
-``failures.json``; the Cache Manager (``cache_manager_web/``) lists them for
+The command prints one line per task with the number of its pages and how many
+of them ended in each outcome.  The Cache Manager lists the failed ones for
 review.  Exits with status 1 when no selected task has answers, the task list
 cannot be read, a task's answers or cache cannot be read, or a URL raised an
 unexpected error; and 0 otherwise, including when captures failed.

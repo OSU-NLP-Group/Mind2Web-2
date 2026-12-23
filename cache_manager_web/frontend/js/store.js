@@ -6,38 +6,27 @@
  */
 
 const state = {
-    // Cache status
+    // The loaded folder
     loaded: false,
     agentName: '',
     agentPath: '',
-    stats: {},
+    tasks: [],                  // rows of /api/tasks
+    issues: [],                 // [{task_id, url, severity}], the pages with an issue in every task
+    issueCursor: -1,            // the issue last visited with n / N
 
-    // Tasks
-    tasks: [],            // [{task_id, total_urls, web_urls, pdf_urls, failed_urls, pending_urls, reviewed_count, issue_count, issue_reviewed_count}]
-    taskIssues: {},       // {task_id: {count, severity}}
+    // The selected task and page
     selectedTaskId: null,
-
-    // URLs for current task
-    urls: [],             // [{url, content_type, domain, path, issues, severity, reviewed}]
-    selectedUrl: null,
-    urlTotal: 0,
-    urlReviewedCount: 0,
-
-    // Preview
-    previewMode: 'screenshot',  // 'screenshot' | 'text' | 'answer'
-    currentText: null,
-    currentIssues: null,
+    urls: [],                   // rows of /api/tasks/{id}/urls
     answers: [],                // [{name, content}]
-
-    // Issue navigation
-    issueIndex: [],       // [{task_id, url, severity, ...}]
-    issueCursor: -1,
+    selectedUrl: null,
+    currentText: null,          // what the Text view shows; null while it loads
+    previewMode: 'screenshot',  // 'screenshot' | 'text' | 'answer'
 
     // Filters
     taskSearch: '',
     taskIssuesOnly: false,
     urlSearch: '',
-    urlContentFilter: 'all',  // 'all' | 'web' | 'pdf'
+    urlContentFilter: 'all',    // 'all' | 'web' | 'pdf'
     urlIssuesFilter: false,
     urlTodoFilter: false,
 
@@ -45,9 +34,6 @@ const state = {
     batchActive: false,
     batchTotal: 0,
     batchCompleted: 0,
-
-    // Content version — incremented on capture to bust browser cache
-    contentVersion: 0,
 
     // Zoom
     fitToWidth: true,

@@ -172,7 +172,7 @@ async function init() {
             targetSection.innerHTML = `
                 <div class="no-target">
                     No capture target set.<br>
-                    Select a URL in Cache Manager and click "Open in Browser" first.
+                    Select a page in the Cache Manager and click "Recapture Live" first.
                 </div>
             `;
             captureBtn.disabled = true;

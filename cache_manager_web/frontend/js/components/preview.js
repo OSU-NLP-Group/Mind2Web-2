@@ -1,11 +1,9 @@
 /**
- * Preview panel component — screenshot, text, and answer views.
+ * Preview panel: the selected page's screenshot (or PDF) and text, and the task's answers.
  */
 import { getState, setState, subscribe } from '../store.js';
 import * as api from '../api.js';
-
-let currentImgEl = null;  // current screenshot <img> element
-let currentImgSrc = '';   // track current image source to avoid reloads
+import { captureNotice, isStored, $, esc } from '../actions.js';
 
 // DOMPurify settings for rendered answers, on top of its defaults (which drop scripts and event handlers)
 const ANSWER_SANITIZER = {
@@ -14,244 +12,125 @@ const ANSWER_SANITIZER = {
 };
 
 export function initPreview() {
-    // Mode tabs
-    document.querySelectorAll('.mode-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-            setState({ previewMode: btn.dataset.mode });
-        });
-    });
-
-    // Zoom controls
-    document.getElementById('btn-fit-width').addEventListener('click', () => {
-        setState({ fitToWidth: !getState().fitToWidth, zoomLevel: 1.0 });
-    });
-    document.getElementById('btn-zoom-in').addEventListener('click', () => {
-        setState({ fitToWidth: false, zoomLevel: Math.min(5, getState().zoomLevel * 1.15) });
-    });
-    document.getElementById('btn-zoom-out').addEventListener('click', () => {
-        setState({ fitToWidth: false, zoomLevel: Math.max(0.1, getState().zoomLevel / 1.15) });
-    });
-
-    // Ctrl+Wheel zoom on screenshot
-    document.getElementById('view-screenshot').addEventListener('wheel', (e) => {
-        if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-            const s = getState();
-            const factor = e.deltaY < 0 ? 1.1 : 0.9;
-            setState({ fitToWidth: false, zoomLevel: Math.max(0.1, Math.min(5, s.zoomLevel * factor)) });
-        }
+    for (const button of document.querySelectorAll('.mode-btn')) {
+        button.addEventListener('click', () => setState({ previewMode: button.dataset.mode }));
+    }
+    $('#btn-fit-width').addEventListener('click', () => setState({ fitToWidth: !getState().fitToWidth, zoomLevel: 1.0 }));
+    $('#btn-zoom-in').addEventListener('click', () => zoom(1.15));
+    $('#btn-zoom-out').addEventListener('click', () => zoom(1 / 1.15));
+    $('#view-screenshot').addEventListener('wheel', (e) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        zoom(e.deltaY < 0 ? 1.1 : 1 / 1.1);
     }, { passive: false });
+    $('#answer-file-select').addEventListener('change', () => renderAnswer(getState()));
 
-    // Answer file selector
-    document.getElementById('answer-file-select').addEventListener('change', () => {
-        renderAnswer(getState());
-    });
+    subscribe(render, ['previewMode', 'selectedUrl', 'selectedTaskId', 'urls', 'currentText', 'answers', 'fitToWidth',
+                       'zoomLevel']);
+}
 
-    // Subscribe only to preview-related state
-    subscribe(render, [
-        'previewMode', 'selectedUrl', 'selectedTaskId', 'urls',
-        'currentText', 'currentIssues', 'answers',
-        'fitToWidth', 'zoomLevel', 'contentVersion',
-    ]);
+function zoom(factor) {
+    setState({ fitToWidth: false, zoomLevel: Math.min(5, Math.max(0.1, getState().zoomLevel * factor)) });
 }
 
 function render(s) {
-    // Update mode tab active state
-    document.querySelectorAll('.mode-btn').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.mode === s.previewMode);
-    });
-
-    // Show/hide controls
-    document.getElementById('screenshot-controls').style.display = s.previewMode === 'screenshot' ? '' : 'none';
-    document.getElementById('answer-controls').style.display = s.previewMode === 'answer' ? '' : 'none';
-
-    // Show active view
-    document.querySelectorAll('#preview-content .view').forEach(v => v.classList.remove('active'));
-    const activeView = document.getElementById(`view-${s.previewMode}`);
-    if (activeView) activeView.classList.add('active');
-
-    // Update URL display
-    const urlEl = document.getElementById('preview-url');
-    urlEl.textContent = s.selectedUrl || 'No URL selected';
-    if (s.selectedUrl) {
-        urlEl.title = s.selectedUrl;
-    } else {
-        urlEl.title = '';
+    for (const button of document.querySelectorAll('.mode-btn')) {
+        button.classList.toggle('active', button.dataset.mode === s.previewMode);
     }
+    for (const mode of ['screenshot', 'text', 'answer']) {
+        $(`#view-${mode}`).classList.toggle('active', mode === s.previewMode);
+    }
+    $('#screenshot-controls').style.display = s.previewMode === 'screenshot' ? '' : 'none';
+    $('#answer-controls').style.display = s.previewMode === 'answer' ? '' : 'none';
+    $('#btn-fit-width').classList.toggle('active', s.fitToWidth);
+    $('#zoom-label').textContent = s.fitToWidth ? 'Fit' : `${Math.round(s.zoomLevel * 100)}%`;
 
-    // Render based on mode
-    if (s.previewMode === 'screenshot') renderScreenshot(s);
-    else if (s.previewMode === 'text') renderText(s);
-    else if (s.previewMode === 'answer') renderAnswerPanel(s);
-
-    // Update status
-    updateStatus(s);
-
-    // Update fit button
-    document.getElementById('btn-fit-width').classList.toggle('active', s.fitToWidth);
-    document.getElementById('zoom-label').textContent = s.fitToWidth ? 'Fit' : `${Math.round(s.zoomLevel * 100)}%`;
+    const page = s.urls.find((u) => u.url === s.selectedUrl);
+    $('#preview-url').textContent = $('#preview-url').title = page?.url ?? 'No URL selected';
+    if (s.previewMode === 'screenshot') renderScreenshot(s, page);
+    if (s.previewMode === 'text') {
+        $('#text-content').textContent = page ? s.currentText ?? 'Loading text...' : 'Select a URL to view text content';
+    }
+    if (s.previewMode === 'answer') renderAnswer(s);
+    renderStatus(page);
 }
 
-function renderScreenshot(s) {
-    const container = document.getElementById('screenshot-container');
+let shownContent = null;  // what the Screenshot view shows, so that a render does not load it again
 
-    if (!s.selectedTaskId || !s.selectedUrl) {
-        container.innerHTML = '<div class="placeholder">Select a URL to preview</div>';
-        currentImgEl = null;
-        currentImgSrc = '';
-        return;
-    }
-
-    // Check content type
-    const urlData = s.urls.find(u => u.url === s.selectedUrl);
-    if (urlData?.content_type === 'pdf') {
-        const pdfSrc = api.pdfUrl(s.selectedTaskId, s.selectedUrl);
-        container.innerHTML = `<iframe src="${pdfSrc}" class="pdf-embed"></iframe>`;
-        currentImgEl = null;
-        currentImgSrc = '';
-        return;
-    }
-    if (urlData?.content_type === 'failed' || urlData?.content_type === 'pending') {
-        const note = document.createElement('div');
-        note.className = 'placeholder';
-        note.textContent = urlData.content_type === 'failed'
-            ? `No page stored: capturing it failed (${urlData.failure?.reason || 'unknown reason'}).`
-            : 'No page stored: not captured yet.';
-        container.replaceChildren(note);
-        currentImgEl = null;
-        currentImgSrc = '';
-        return;
-    }
-
-    const imgSrc = api.screenshotUrl(s.selectedTaskId, s.selectedUrl, s.contentVersion);
-
-    // Recreate img if URL or version changed
-    if (imgSrc !== currentImgSrc) {
-        currentImgSrc = imgSrc;
-        const img = document.createElement('img');
-        img.style.opacity = '0';
-        img.style.transition = 'opacity .2s ease';
-        img.src = imgSrc;
-        img.alt = 'Screenshot';
-        img.addEventListener('load', () => {
-            img.style.opacity = '1';
-            const loader = container.querySelector('.screenshot-loading');
-            if (loader) loader.remove();
-            document.getElementById('screenshot-info').textContent =
-                `${img.naturalWidth} x ${img.naturalHeight}`;
-        });
-        img.addEventListener('error', () => {
-            container.innerHTML = '<div class="placeholder">Screenshot not available</div>';
-            currentImgEl = null;
-            currentImgSrc = '';
-        });
-        container.innerHTML = '<div class="screenshot-loading">Loading screenshot...</div>';
-        container.appendChild(img);
-        currentImgEl = img;
-    }
-
-    // Apply zoom / fit
-    if (currentImgEl) {
-        if (s.fitToWidth) {
-            currentImgEl.style.maxWidth = '100%';
-            currentImgEl.style.width = '100%';
-            currentImgEl.style.height = 'auto';
-            currentImgEl.classList.remove('original-size');
+function renderScreenshot(s, page) {
+    const container = $('#screenshot-container');
+    const content = !page ? 'Select a URL to preview'
+        : isStored(page) ? api.contentUrl(s.selectedTaskId, page.content_type === 'pdf' ? 'pdf' : 'screenshot', page)
+        : captureNotice(page);
+    if (content !== shownContent) {
+        shownContent = content;
+        $('#screenshot-info').textContent = '';
+        if (page?.content_type === 'web') {
+            const image = new Image();
+            image.alt = 'Screenshot';
+            image.onload = () => {
+                if (content !== shownContent) return;  // another page was selected meanwhile
+                container.replaceChildren(image);
+                $('#screenshot-info').textContent = `${image.naturalWidth} x ${image.naturalHeight}`;
+                applyZoom(getState());
+            };
+            image.onerror = () => {
+                if (content !== shownContent) return;
+                container.innerHTML = '<div class="placeholder">The screenshot cannot be shown</div>';
+            };
+            container.innerHTML = '<div class="placeholder">Loading screenshot...</div>';
+            image.src = content;
+        } else if (page?.content_type === 'pdf') {
+            container.innerHTML = `<iframe src="${esc(content)}" class="pdf-embed"></iframe>`;
         } else {
-            currentImgEl.style.maxWidth = 'none';
-            const w = currentImgEl.naturalWidth || 800;
-            currentImgEl.style.width = `${Math.round(w * s.zoomLevel)}px`;
-            currentImgEl.style.height = 'auto';
-            currentImgEl.classList.add('original-size');
+            container.innerHTML = `<div class="placeholder">${esc(content)}</div>`;
         }
     }
+    applyZoom(s);
 }
 
-function renderText(s) {
-    const pre = document.getElementById('text-content');
-    const urlData = s.urls.find(u => u.url === s.selectedUrl);
-    if (urlData?.content_type === 'pdf') {
-        const flagged = urlData.severity === 'definite';
-        pre.textContent = flagged
-            ? 'PDF content — flagged as having issues.\nUse the Screenshot tab to view, or Upload PDF to replace.'
-            : 'PDF content — use the Screenshot tab to view.\nYou can also drag & drop a .pdf file onto the preview to replace it.';
-    } else if (s.currentText != null) {
-        pre.textContent = s.currentText;
-    } else if (s.selectedUrl) {
-        pre.textContent = 'Loading text...';
-    } else {
-        pre.textContent = 'Select a URL to view text content';
-    }
-}
-
-function renderAnswerPanel(s) {
-    const select = document.getElementById('answer-file-select');
-    // Rebuild options if answer list changed
-    const currentOptions = [...select.options].map(o => o.value).join(',');
-    const newOptions = s.answers.map((_, i) => String(i)).join(',');
-    if (currentOptions !== newOptions) {
-        select.innerHTML = '';
-        if (s.answers.length === 0) {
-            const opt = document.createElement('option');
-            opt.textContent = 'No answer files';
-            opt.disabled = true;
-            select.appendChild(opt);
-        } else {
-            s.answers.forEach((a, i) => {
-                const opt = document.createElement('option');
-                opt.value = i;
-                opt.textContent = a.name;
-                select.appendChild(opt);
-            });
-        }
-    }
-    renderAnswer(s);
+function applyZoom(s) {
+    const image = $('#screenshot-container img');
+    if (!image) return;
+    image.style.maxWidth = s.fitToWidth ? '100%' : 'none';
+    image.style.width = s.fitToWidth ? '100%' : `${Math.round(image.naturalWidth * s.zoomLevel)}px`;
+    image.classList.toggle('original-size', !s.fitToWidth);
 }
 
 function renderAnswer(s) {
-    const el = document.getElementById('answer-content');
-    const select = document.getElementById('answer-file-select');
-    const idx = parseInt(select.value, 10);
-    if (s.answers.length > 0 && idx >= 0 && idx < s.answers.length) {
-        let text = s.answers[idx].content;
-        // Highlight current URL if present
-        if (s.selectedUrl && text.includes(s.selectedUrl)) {
-            text = text.replaceAll(s.selectedUrl, `**>>> ${s.selectedUrl} <<<**`);
-        }
-        if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
-            // Answers come from the agents under review: keep their Markdown, drop scripts and event handlers,
-            // styles that could lay content over the UI, and forms and their controls, which could send
-            // requests to this server from its own origin
-            el.innerHTML = DOMPurify.sanitize(marked.parse(text), ANSWER_SANITIZER);
-        } else {
-            const pre = document.createElement('pre');
-            pre.textContent = text;
-            el.replaceChildren(pre);
-        }
-    } else {
-        el.textContent = s.answers.length === 0
-            ? (s.selectedTaskId ? 'No answer files found for this task.' : 'Select a task to view answers.')
-            : '';
+    const select = $('#answer-file-select');
+    const names = s.answers.map((a) => a.name);
+    if (names.join('\n') !== [...select.options].map((o) => o.value).join('\n')) {
+        select.innerHTML = names.map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join('');
+    }
+    const el = $('#answer-content');
+    const answer = s.answers.find((a) => a.name === select.value);
+    if (!answer) {
+        el.textContent = s.selectedTaskId ? 'No answer files found for this task.' : 'Select a task to view answers.';
+        return;
+    }
+    const text = s.selectedUrl
+        ? answer.content.replaceAll(s.selectedUrl, () => `**>>> ${s.selectedUrl} <<<**`) : answer.content;
+    if (window.marked && window.DOMPurify) {
+        // Answers come from the agents under review: keep their Markdown, drop scripts and event handlers,
+        // styles that could lay content over the UI, and forms and their controls, which could send
+        // requests to this server from its own origin
+        el.innerHTML = window.DOMPurify.sanitize(window.marked.parse(text), ANSWER_SANITIZER);
+    } else {  // offline: they come from a CDN
+        el.innerHTML = `<pre>${esc(text)}</pre>`;
     }
 }
 
-function updateStatus(s) {
-    const el = document.getElementById('preview-status');
-    if (!s.selectedUrl) {
+function renderStatus(page) {
+    const el = $('#preview-status');
+    if (!page) {
         el.textContent = 'Ready';
         el.className = 'status-text';
         return;
     }
-    if (s.currentIssues?.has_issues) {
-        const cnt = (s.currentIssues.keywords?.length || 0) + (s.currentIssues.patterns?.length || 0);
-        const kw = [...(s.currentIssues.keywords || []), ...(s.currentIssues.patterns || [])].slice(0, 5).join(', ');
-        el.textContent = `${cnt} issue(s) detected: ${kw}`;
-        el.className = 'status-text warning';
-    } else if (s.currentText != null) {
-        el.textContent = 'No issues detected';
-        el.className = 'status-text success';
-    } else {
-        el.textContent = 'Loading...';
-        el.className = 'status-text';
-    }
+    const parts = [page.issues.length ? `Issues: ${page.issues.join(', ')}` : 'No issues detected'];
+    if (isStored(page) && page.time) parts.push(`captured ${new Date(page.time).toLocaleString()}`);
+    if (page.final_url) parts.push(`redirected to ${page.final_url}`);
+    el.textContent = el.title = parts.join(' · ');
+    el.className = `status-text ${page.issues.length ? 'warning' : 'success'}`;
 }

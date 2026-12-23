@@ -12,38 +12,29 @@ import json
 
 import pytest
 
-from mind2web2 import pages, results
+from mind2web2 import crawl, pages, results
 from mind2web2.llm_client import JudgeUsage
 from mind2web2.pages import HarnessError, browser_for_run, shared_browser
-from mind2web2.utils.cache_filesys import CacheFileSys, CacheIndexError
+from mind2web2.utils.cache_filesys import CacheFileSys
 
 from judging import page_cache, page_loader
 from offline_eval import SyntheticCache
 from test_judge_failures import TWO_SOURCES, JudgedClient, answer_log, evaluate, saved_results, toy_script
 
 
-def _unreadable_page(self, url, get_screenshot=True):
-    raise OSError(28, "No space left on device")
-
-
-def _unreadable_failures(self, url):
-    raise CacheIndexError("failures.json", "not a JSON object")
+def unreadable(*args):
+    raise OSError(5, "Input/output error")
 
 
 @pytest.mark.parametrize("swallow_errors", [False, True], ids=["propagated", "caught_by_the_script"])
-@pytest.mark.parametrize("broken", ["page_read", "failure_index"])
+@pytest.mark.parametrize("broken", ["lookup", "text"])
 def test_a_page_cache_that_cannot_be_read_leaves_the_answer_unscored(tmp_path, monkeypatch, broken, swallow_errors):
-    if broken == "page_read":
-        monkeypatch.setattr(SyntheticCache, "get_web", _unreadable_page)
-    else:
-        monkeypatch.setattr(SyntheticCache, "has", lambda self, url: None)
-        monkeypatch.setattr(SyntheticCache, "failure", _unreadable_failures)
+    monkeypatch.setattr(SyntheticCache, broken, unreadable)
     evaluated, results_root = evaluate(tmp_path, monkeypatch, JudgedClient(), toy_script(TWO_SOURCES, swallow_errors))
     assert evaluated == []
     assert saved_results(results_root) == []
     log = answer_log(results_root)
-    assert "failed because of the evaluation environment: " + (
-        "OSError" if broken == "page_read" else "CacheIndexError") in log
+    assert "failed because of the evaluation environment: OSError" in log
     if swallow_errors:  # the script carried on, so eval_runner's check of the result caught it
         assert "page load(s) failed because of the evaluation environment" in log
 
@@ -75,11 +66,11 @@ def unlaunchable_browser(monkeypatch):
     """Every browser created is an :class:`UnlaunchableBrowser`."""
     UnlaunchableBrowser.instances.clear()
     monkeypatch.setattr(pages, "BatchBrowserManager", UnlaunchableBrowser)
-    monkeypatch.setattr(pages, "is_pdf", _not_a_pdf)
+    monkeypatch.setattr(crawl, "is_pdf", _not_a_pdf)
 
 
 def test_a_browser_that_cannot_be_launched_leaves_the_answer_unscored(tmp_path, monkeypatch, unlaunchable_browser):
-    monkeypatch.setattr(SyntheticCache, "has", lambda self, url: None)  # nothing cached: captured live
+    monkeypatch.setattr(SyntheticCache, "lookup", lambda self, url: None)  # nothing cached: captured live
     evaluated, results_root = evaluate(tmp_path, monkeypatch, JudgedClient(), toy_script(TWO_SOURCES, False))
     assert evaluated == []
     assert saved_results(results_root) == []
@@ -90,7 +81,7 @@ def test_a_browser_that_cannot_be_launched_leaves_the_answer_unscored(tmp_path, 
 
 
 def test_after_one_harness_failure_the_answer_loads_no_more_pages(tmp_path, unlaunchable_browser):
-    loader = page_loader(CacheFileSys(str(tmp_path)))
+    loader = page_loader(CacheFileSys(tmp_path))
     for _ in range(2):
         with pytest.raises(HarnessError):
             asyncio.run(loader.load("https://example.com/missing"))

@@ -57,6 +57,7 @@ from PIL import Image
 from pydantic import BaseModel
 
 from mind2web2.llm_client import DEFAULT_JUDGE_MODEL
+from mind2web2.utils.cache_filesys import Entry
 
 POLICIES = ("all_true", "hash", "empty", "long")
 LIST_LENGTHS = {"all_true": 2, "hash": 2, "empty": 0, "long": 12}
@@ -201,35 +202,16 @@ class FakeLLMClient:
 
 
 class SyntheticCache:
-    """Duck-typed ``CacheFileSys`` that serves a synthetic page for every URL."""
+    """What evaluation uses of ``CacheFileSys``, with a synthetic web page stored for every URL."""
 
-    def __init__(self) -> None:
-        self.requested: list[str] = []
+    def lookup(self, url: str) -> Entry:
+        return Entry(url, "web", file="offline")
 
-    def has(self, url: str) -> str:
-        self.requested.append(url)
-        return "web"
+    def text(self, entry: Entry) -> str:
+        return f"Offline cached page for {entry.url}."
 
-    def get_web(self, url: str, get_screenshot: bool = True):
-        return f"Offline cached page for {url}.", (_TINY_JPEG if get_screenshot else None)
-
-    def get_pdf(self, url: str) -> bytes:
-        raise KeyError(url)
-
-    def put_web(self, *args: Any, **kwargs: Any) -> None:
-        pass
-
-    def put_pdf(self, *args: Any, **kwargs: Any) -> None:
-        pass
-
-    def failure(self, url: str) -> None:
-        return None
-
-    def record_failure(self, *args: Any, **kwargs: Any) -> None:
-        pass
-
-    def get_all_urls(self) -> list[str]:
-        return []
+    def screenshot(self, entry: Entry) -> bytes:
+        return _TINY_JPEG
 
 
 class FakeGoogleMapsTool:

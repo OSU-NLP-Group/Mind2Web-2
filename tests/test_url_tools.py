@@ -1,9 +1,9 @@
-"""URL extraction from answers and the normalization that decides when two URLs are the same page."""
+"""The URLs in an answer's text, the form in which a URL is opened, and when two URLs name the same page."""
 from __future__ import annotations
 
 import pytest
 
-from mind2web2.utils.url_tools import normalize_url_keep_case, normalize_url_simple, regex_find_urls
+from mind2web2.utils.url_tools import page_key, regex_find_urls, web_url
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -65,18 +65,57 @@ def test_regex_find_urls(text, expected):
     assert regex_find_urls(text) == expected
 
 
-def test_normalized_form_ignores_surface_differences():
-    forms = [
-        "https://example.com/Page",
-        "http://www.example.com/page/",
-        "https://example.com/page?utm_source=chatgpt.com#section",
-        "https://EXAMPLE.com/%50age",
-    ]
-    assert {normalize_url_simple(u) for u in forms} == {"https://example.com/page"}
-    assert normalize_url_simple("https://example.com/p?id=1&utm_medium=x") == "https://example.com/p?id=1"
+@pytest.mark.parametrize("written, opened", [
+    ("https://example.com/a?b=c#top", "https://example.com/a?b=c#top"),
+    (" example.com/a ", "https://example.com/a"),
+    ("HTTP://Example.com/A", "http://Example.com/A"),
+    (r"https://example.com/some\_page", "https://example.com/some_page"),
+    ("https://example.com/a?utm_source=chatgpt.com&id=1&gclid=x", "https://example.com/a?id=1"),
+    ("https://example.com/a?fbclid=x", "https://example.com/a"),
+])
+def test_web_url_gives_the_form_to_open(written, opened):
+    assert web_url(written) == opened
 
 
-def test_case_preserving_form_differs_from_the_normalized_form_only_in_letter_case():
-    url = "http://www.Example.com/Docs/Page/?utm_source=x#top"
-    assert normalize_url_keep_case(url) == "https://Example.com/Docs/Page"
-    assert normalize_url_simple(url) == normalize_url_keep_case(url).lower()
+@pytest.mark.parametrize("text", ["", "N/A", "None provided", "about:blank", "javascript:alert(1)", "file:///etc/passwd",
+                                  "mailto:me@example.com", "me@example.com", "http://localhost:8000/", "https://",
+                                  "http://[::1", "a b.c/d"])
+def test_web_url_refuses_what_is_not_the_url_of_a_web_page(text):
+    with pytest.raises(ValueError, match="not the URL of a web page|Invalid IPv6 URL"):
+        web_url(text)
+    assert page_key(text) == text  # which no page has
+
+
+SAME_PAGE = [
+    ["https://example.com/Page", "http://www.example.com/Page/", "example.com/Page", "https://EXAMPLE.com:443/%50age",
+     "https://example.com/Page?utm_source=chatgpt.com#section", r"https://example.com\/Page", "https://example.com./Page"],
+    ["https://example.com/", "https://www.example.com", "http://example.com:80?", "https://example.com/#top"],
+    ["https://example.com/a b", "https://example.com/a%20b", "https://example.com/a%20b?"],
+    ["https://example.com/s?q=a b&x=", "https://example.com/s?q=a+b&x=", "https://example.com/s/?q=a%20b&&x="],
+    ["https://zh.wikipedia.org/wiki/\u4e2d\u6587", "https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87",
+     "https://zh.wikipedia.org/wiki/%e4%b8%ad%e6%96%87"],
+    ["https://app.example.com/#/users/1", "http://app.example.com/#/users/1/"],
+]
+OTHER_PAGES = [
+    "https://example.com/page",             # letter case can select another page
+    "https://example.com/Page?id=1",
+    "https://example.com:8080/Page",
+    "https://en.example.com/Page",
+    "https://example.com/a%2520b",
+    "https://example.com/a%2Fb",            # not the path a/b
+    "https://example.com/a/b",
+    "https://example.com/search?q=C%23",    # not ?q=C with a fragment
+    "https://example.com/search?q=C",
+    "https://example.com/s?q=a%26x=",       # not ?q=a&x=
+    "https://example.com/s?q=a&x=",
+    "https://example.com/s?q=a%2Bb&x=",
+    "https://app.example.com/#/users/2",
+    "https://app.example.com/#!users",
+]
+
+
+def test_the_page_key_is_the_same_for_the_spellings_of_a_page_and_differs_between_pages():
+    keys = [{page_key(url) for url in spellings} for spellings in SAME_PAGE] + [{page_key(url)} for url in OTHER_PAGES]
+    assert [len(spellings) for spellings in keys] == [1] * len(keys)
+    assert len(set.union(*keys)) == len(keys)
+    assert all(page_key(key) == key for key in set.union(*keys))

@@ -22,8 +22,6 @@ import httpx
 import pymupdf
 from PIL import Image
 
-from ..utils.url_tools import normalize_url_for_browser
-
 _log = logging.getLogger(__name__)
 
 PDF_MAGIC = b"%PDF-"  # PDF file header
@@ -90,7 +88,6 @@ async def is_pdf(url: str, logger: Optional[logging.Logger] = None,
     so the caller loads the URL in a browser.
     """
     log = logger or _log
-    url = normalize_url_for_browser(url)
     if is_pdf_by_suffix(url):
         log.debug(f"URL pattern indicates PDF: {url}")
         return True

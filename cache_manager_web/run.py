@@ -1,117 +1,67 @@
 #!/usr/bin/env python3
-"""Entry point for the web-based Cache Manager.
+"""Start the Cache Manager and open it in the browser.
 
-Usage:
-    uv run python cache_manager_web/run.py [agent_name_or_path] [--port 8000]
-
-Examples:
-    uv run python cache_manager_web/run.py zhoukai                # Agent name (resolves to <cache-dir>/zhoukai)
-    uv run python cache_manager_web/run.py /path/to/agent/cache   # Full path
-
-Opens the Cache Manager web UI in your default browser.  The server accepts
-requests only for the loopback host names unless ``--host`` names another
-interface; see ``LocalRequestGuard`` in ``backend/app.py``.
+    uv run python cache_manager_web/run.py my_agent                 # cache/my_agent
+    uv run python cache_manager_web/run.py /path/to/cache/my_agent
 """
-
-import os
-import sys
 import argparse
+import sys
+import threading
 import webbrowser
 from pathlib import Path
 
-# Ensure project root is on the path so we can import mind2web2
-project_root = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(project_root))
+import uvicorn
 
-from cache_manager_web.backend.config import DEFAULT_PORT, LOOPBACK_HOSTS  # noqa: E402
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-WILDCARD_HOSTS = ("0.0.0.0", "::", "")
+from cache_manager_web.backend.app import ANY_ADDRESS, LOOPBACK_HOSTS, create_app  # noqa: E402
 
-
-def resolve_cache_folder(arg: str, cache_root: Path) -> Path:
-    """Resolve an agent name or path to a cache folder.
-
-    If the argument is an existing directory, use it directly.
-    Otherwise, treat it as an agent name under ``cache_root``.
-    """
-    path = Path(arg)
-
-    # If it's already a valid directory path, use it as-is
-    if path.is_dir():
-        return path.resolve()
-
-    # Treat as agent name: look under cache root
-    agent_path = cache_root / arg
-    if agent_path.is_dir():
-        return agent_path.resolve()
-
-    # Not found — list available agents and exit
-    available = sorted(d.name for d in cache_root.iterdir() if d.is_dir()) if cache_root.is_dir() else []
-    msg = f"Cache folder not found: '{arg}'"
-    if available:
-        msg += f"\nAvailable agents: {', '.join(available)}"
-    else:
-        msg += f"\nNo agent folders found in {cache_root}"
-    print(msg, file=sys.stderr)
-    sys.exit(1)
+WILDCARD_HOSTS = ("0.0.0.0", "::")
 
 
-def allowed_hosts(host: str) -> str:
-    """The ``CM_ALLOWED_HOSTS`` value for a server bound to ``host``: the loopback names, plus ``host`` itself,
-    or plus ``"*"`` (any IP address) when ``host`` is a wildcard address."""
-    extra = "*" if host in WILDCARD_HOSTS else host.strip("[]").lower()
-    return ",".join(dict.fromkeys([*LOOPBACK_HOSTS, extra]))
+def find_folder(agent: str, cache_dir: Path) -> Path:
+    """The cache folder that ``agent`` names: a path, or an agent under ``cache_dir``."""
+    for folder in (cache_dir / agent, Path(agent)):
+        if folder.is_dir():
+            return folder.resolve()
+    agents = sorted(d.name for d in cache_dir.iterdir() if d.is_dir()) if cache_dir.is_dir() else []
+    raise SystemExit(f"No cache folder {agent!r}; agents in {cache_dir}: {', '.join(agents) or 'none'}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Cache Manager Web UI")
-    parser.add_argument("agent", nargs="?", default=None,
-                        help="Agent name (e.g. 'zhoukai'), looked up under --cache-dir, or the path of an agent's cache folder")
-    parser.add_argument("--cache-dir", type=Path, default=project_root / "cache",
-                        help="Directory holding one cache folder per agent (default: %(default)s)")
-    parser.add_argument("--answers-dir", type=Path, default=None,
-                        help="Directory holding one answers folder per agent, shown in the Answer view "
-                             "(default: the 'answers' directory next to the cache directory)")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to run on (default: %(default)s)")
+class Server(uvicorn.Server):
+    async def shutdown(self, sockets=None) -> None:
+        """Stop the server, which waits for every response to end, so also for the events that open pages listen to."""
+        self.config.app.state.session.end_events()
+        await super().shutdown(sockets)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Review the cached pages of an agent and capture the broken ones again.")
+    parser.add_argument("agent", nargs="?", help="Agent name, looked up in --cache-dir, or the path of its cache folder.")
+    parser.add_argument("--cache-dir", type=Path, default=PROJECT_ROOT / "cache",
+                        help="Directory with a cache folder per agent (default: %(default)s).")
+    parser.add_argument("--answers-dir", type=Path,
+                        help="Directory with an answers folder per agent (default: 'answers' next to the cache directory).")
+    parser.add_argument("--port", type=int, default=8000, help="Port (default: %(default)s).")
     parser.add_argument("--host", default="127.0.0.1",
-                        help="Interface to bind to (default: %(default)s). A wildcard address such as 0.0.0.0 "
-                             "lets any machine that can reach the port read and change the cache.")
-    parser.add_argument("--no-browser", action="store_true", help="Don't auto-open browser")
+                        help="Address to listen on (default: %(default)s). With 0.0.0.0, anyone who can reach this "
+                             "machine can read and change the cache.")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open the browser.")
     args = parser.parse_args()
 
-    # The app reads its settings from the environment when uvicorn imports it
-    if args.agent:
-        cache_folder = resolve_cache_folder(args.agent, args.cache_dir)
-        os.environ["CM_INITIAL_CACHE_FOLDER"] = str(cache_folder)
-    if args.answers_dir:
-        os.environ["CM_ANSWERS_DIR"] = str(args.answers_dir.resolve())
-    os.environ["CM_ALLOWED_HOSTS"] = allowed_hosts(args.host)
-    if args.host in WILDCARD_HOSTS:
-        print(f"Warning: --host {args.host!r} serves every network interface, and the Cache Manager has no "
-              "authentication: anyone who can reach the port can read and change the cache. Other machines "
-              "must use this machine's IP address; host names other than localhost are refused.", file=sys.stderr)
-
-    # Open browser after a short delay
+    folder = find_folder(args.agent, args.cache_dir) if args.agent else None
+    wildcard = args.host in WILDCARD_HOSTS
+    app = create_app(folder, args.answers_dir, allowed_hosts=[*LOOPBACK_HOSTS, ANY_ADDRESS if wildcard else args.host])
     if not args.no_browser:
-        import threading
-        browser_host = "127.0.0.1" if args.host in WILDCARD_HOSTS else args.host
-        if ":" in browser_host and not browser_host.startswith("["):
-            browser_host = f"[{browser_host}]"  # an IPv6 address
-
-        def open_browser():
-            import time
-            time.sleep(1.0)
-            webbrowser.open(f"http://{browser_host}:{args.port}")
-        threading.Thread(target=open_browser, daemon=True).start()
-
-    import uvicorn
-    uvicorn.run(
-        "cache_manager_web.backend.app:app",
-        host=args.host,
-        port=args.port,
-        reload=False,
-        log_level="info",
-    )
+        host = "127.0.0.1" if wildcard else f"[{args.host}]" if ":" in args.host else args.host
+        opening = threading.Timer(1, webbrowser.open, [f"http://{host}:{args.port}"])
+        opening.daemon = True
+        opening.start()
+    try:
+        Server(uvicorn.Config(app, host=args.host, port=args.port)).run()
+    except KeyboardInterrupt:  # Ctrl+C, which uvicorn passes on once the server has stopped
+        pass
 
 
 if __name__ == "__main__":

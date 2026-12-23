@@ -1,146 +1,57 @@
 /**
- * API client for Cache Manager backend.
+ * Client of the Cache Manager's HTTP API.  A request that the server refuses throws an Error with its reason.
  */
 
-const BASE = '';  // Same origin
+const enc = encodeURIComponent;
 
-async function request(method, path, body = null) {
-    const opts = { method, headers: {} };
-    if (body !== null) {
-        opts.headers['Content-Type'] = 'application/json';
-        opts.body = JSON.stringify(body);
+async function request(method, path, body) {
+    const isForm = body instanceof FormData;
+    const response = await fetch(path, {
+        method,
+        body: body === undefined || isForm ? body : JSON.stringify(body),
+        headers: body === undefined || isForm ? {} : { 'Content-Type': 'application/json' },
+    });
+    if (!response.ok) {
+        const { detail } = await response.json().catch(() => ({}));
+        throw new Error(detail || `HTTP ${response.status}`);
     }
-    const res = await fetch(BASE + path, opts);
-    if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || `HTTP ${res.status}`);
-    }
-    return res;
+    return response;
 }
 
-export async function getStatus() {
-    return (await request('GET', '/api/status')).json();
-}
+const json = async (...args) => (await request(...args)).json();
 
-export async function loadCache(path) {
-    return (await request('POST', '/api/load', { path })).json();
-}
+export const getStatus = () => json('GET', '/api/status');
+export const loadCache = (path) => json('POST', '/api/load', { path });
+export const getTasks = () => json('GET', '/api/tasks');
+export const getUrls = (taskId) => json('GET', `/api/tasks/${enc(taskId)}/urls`);
+export const getAnswers = (taskId) => json('GET', `/api/answers/${enc(taskId)}`);
 
-export async function getTasks() {
-    return (await request('GET', '/api/tasks')).json();
-}
+/** The address of a page's `part`: "text", "screenshot", or "pdf". */
+export const contentUrl = (taskId, part, page) =>
+    `/api/content/${enc(taskId)}/${part}?url=${enc(page.url)}&version=${enc(page.version)}`;
+export const getText = async (taskId, page) => (await request('GET', contentUrl(taskId, 'text', page))).text();
 
-export async function getUrls(taskId) {
-    return (await request('GET', `/api/tasks/${encodeURIComponent(taskId)}/urls`)).json();
-}
+export const acceptUrl = (taskId, url) => json('POST', `/api/review/${enc(taskId)}`, { url });
+export const flagUrl = (taskId, url) => json('POST', `/api/flag/${enc(taskId)}`, { url });
+export const resetUrl = (taskId, url) => json('POST', `/api/reset/${enc(taskId)}`, { url });
+export const addUrl = (taskId, url) => json('POST', `/api/urls/${enc(taskId)}`, { url });
+export const renameUrl = (taskId, oldUrl, newUrl) =>
+    json('POST', `/api/urls/${enc(taskId)}/rename`, { old_url: oldUrl, new_url: newUrl });
+export const deleteUrl = (taskId, url) => json('DELETE', `/api/urls/${enc(taskId)}?url=${enc(url)}`);
 
-export async function getText(taskId, url) {
-    return (await request('GET', `/api/content/${encodeURIComponent(taskId)}/text?url=${encodeURIComponent(url)}`)).json();
-}
-
-export function screenshotUrl(taskId, url, version = 0) {
-    return `/api/content/${encodeURIComponent(taskId)}/screenshot?url=${encodeURIComponent(url)}&v=${version}`;
-}
-
-export function pdfUrl(taskId, url) {
-    return `/api/content/${encodeURIComponent(taskId)}/pdf?url=${encodeURIComponent(url)}`;
-}
-
-export async function getAnswers(taskId) {
-    return (await request('GET', `/api/answers/${encodeURIComponent(taskId)}`)).json();
-}
-
-export async function setReview(taskId, url, status) {
-    return (await request('POST', `/api/review/${encodeURIComponent(taskId)}`, { url, status })).json();
-}
-
-export async function getReviewProgress() {
-    return (await request('GET', '/api/review-progress')).json();
-}
-
-export async function setCaptureTarget(taskId, url) {
-    return (await request('POST', '/api/capture/target', { task_id: taskId, url })).json();
-}
-
-export async function deleteUrl(taskId, url) {
-    return (await request('DELETE', `/api/urls/${encodeURIComponent(taskId)}?url=${encodeURIComponent(url)}`)).json();
-}
-
-export async function getIssues() {
-    return (await request('GET', '/api/issues')).json();
-}
-
-export async function startBatch(items) {
-    return (await request('POST', '/api/capture/batch/start', { items })).json();
-}
-
-export async function getBatchStatus() {
-    return (await request('GET', '/api/capture/batch/status')).json();
-}
-
-export async function stopBatch() {
-    return (await request('POST', '/api/capture/batch/stop')).json();
-}
-
-export async function flagUrl(taskId, url) {
-    return (await request('POST', `/api/flag/${encodeURIComponent(taskId)}`, { url })).json();
-}
-
-export async function resetUrl(taskId, url) {
-    return (await request('POST', `/api/reset/${encodeURIComponent(taskId)}`, { url })).json();
-}
-
-export async function renameUrl(taskId, oldUrl, newUrl) {
-    return (await request('POST', `/api/urls/${encodeURIComponent(taskId)}/rename`, { old_url: oldUrl, new_url: newUrl })).json();
-}
-
-export async function addUrl(taskId, url) {
-    return (await request('POST', `/api/urls/${encodeURIComponent(taskId)}`, { url })).json();
-}
-
-export async function uploadPdf(taskId, url, file) {
+/** Store a file for a page; `kind` is "pdf" or "mhtml". */
+export function uploadFile(taskId, url, kind, file) {
     const form = new FormData();
     form.append('file', file);
-    const res = await fetch(`/api/upload-pdf/${encodeURIComponent(taskId)}?url=${encodeURIComponent(url)}`, {
-        method: 'POST',
-        body: form,
-    });
-    if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || `HTTP ${res.status}`);
-    }
-    return res.json();
+    return json('POST', `/api/upload-${kind}/${enc(taskId)}?url=${enc(url)}`, form);
 }
 
-export async function uploadMhtml(taskId, url, file) {
-    const form = new FormData();
-    form.append('file', file);
-    const res = await fetch(`/api/upload-mhtml/${encodeURIComponent(taskId)}?url=${encodeURIComponent(url)}`, {
-        method: 'POST',
-        body: form,
-    });
-    if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || `HTTP ${res.status}`);
-    }
-    return res.json();
-}
+export const setCaptureTarget = (taskId, url) => json('POST', '/api/capture/target', { task_id: taskId, url });
+export const startBatch = () => json('POST', '/api/capture/batch/start');
+export const getBatchStatus = () => json('GET', '/api/capture/batch/status');
+export const stopBatch = () => json('POST', '/api/capture/batch/stop');
 
-/**
- * Subscribe to Server-Sent Events.
- * @param {function} onEvent - callback(data)
- * @returns {EventSource}
- */
+/** Call `onEvent` with every event the server sends; the browser reconnects by itself. */
 export function subscribeEvents(onEvent) {
-    const es = new EventSource('/api/events');
-    es.onmessage = (e) => {
-        try {
-            const data = JSON.parse(e.data);
-            onEvent(data);
-        } catch {}
-    };
-    es.onerror = () => {
-        // Auto-reconnect is built into EventSource
-    };
-    return es;
+    new EventSource('/api/events').onmessage = (e) => onEvent(JSON.parse(e.data));
 }
