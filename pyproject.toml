@@ -17,17 +17,18 @@ authors = [
 # ── Runtime dependencies ───────────────────────────────────────────────
 dependencies = [
     "openai>=3",
-    "pydantic>=2",
-    "tqdm",
-    "patchright>=1.58.0",
-    "httpx2",  # the HTTP library of the openai package
-    "python-dateutil",  # imported by several eval scripts
-    "PyMuPDF>=1.24.3",
-    "fastapi",
-    "uvicorn[standard]",
+    "httpx2>=2",               # the HTTP library of the openai package
+    "pydantic>=2.11",
+    "patchright>=1.63",
     "html2text>=2025.4.15",
-    "pillow>=11.3.0",
-    "validators>=0.35.0",
+    "pillow>=12",
+    "pypdfium2>=5",
+    "validators>=0.35",
+    "tqdm>=4.66",
+    "python-dateutil>=2.9",    # imported by several eval scripts
+    # Cache Manager
+    "fastapi>=0.141",
+    "uvicorn[standard]>=0.35",
     "python-multipart>=0.0.22",
 ]
 

@@ -322,9 +322,10 @@ class BatchBrowserManager:
         await _wait_until(page, _HAS_TEXT, TEXT_SECONDS)
         final_url = page.url  # before scrolling, which some pages answer by changing their URL
 
-        window_height = await _scroll_through(page)
-        if window_height > WINDOW["height"]:
-            await page.set_viewport_size({**WINDOW, "height": min(window_height, MAX_HEIGHT)})
+        height = min(await _scroll_through(page), MAX_HEIGHT)
+        # page.set_viewport_size() resizes the browser's window too, by the wrong height if it has a toolbar
+        await cdp.send("Emulation.setDeviceMetricsOverride",
+                       {**WINDOW, "height": height, "deviceScaleFactor": 1, "mobile": False})
         await asyncio.sleep(0.5)  # for what reacts to scrolling, such as a header that hides
         await _wait_until(page, _IMAGES_LOADED, IMAGE_SECONDS, MAX_HEIGHT)
         screenshot = await _take_screenshot(cdp)

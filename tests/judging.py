@@ -5,7 +5,6 @@ import asyncio
 import io
 import logging
 
-import pymupdf
 from PIL import Image
 
 from mind2web2.config import EvaluatorConfig
@@ -54,10 +53,21 @@ def png(width: int = 40, height: int = 30, color=(220, 0, 0)) -> bytes:
 
 def pdf_bytes(*pages: str, size: tuple[int, int] = (600, 800)) -> bytes:
     """A PDF with the given text on each of its pages."""
-    with pymupdf.open() as doc:
-        for text in pages:
-            doc.new_page(width=size[0], height=size[1]).insert_text((72, 72), text)
-        return doc.tobytes()
+    kids = " ".join(f"{4 + 2 * number} 0 R" for number in range(len(pages)))
+    objects = ["<</Type /Catalog /Pages 2 0 R>>", f"<</Type /Pages /Count {len(pages)} /Kids [{kids}]>>",
+               "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>"]
+    for text in pages:
+        content = f"BT /F1 12 Tf 72 {size[1] - 72} Td ({text}) Tj ET"
+        objects += [f"<</Type /Page /Parent 2 0 R /MediaBox [0 0 {size[0]} {size[1]}] /Contents {len(objects) + 2} 0 R"
+                    f" /Resources <</Font <</F1 3 0 R>>>>>>",
+                    f"<</Length {len(content)}>>\nstream\n{content}\nendstream"]
+    data, offsets = "%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += f"{number} 0 obj\n{body}\nendobj\n"
+    table = "".join(f"{offset:010} 00000 n \n" for offset in offsets)
+    return (f"{data}xref\n0 {len(objects) + 1}\n0000000000 65535 f \n{table}"
+            f"trailer\n<</Size {len(objects) + 1} /Root 1 0 R>>\nstartxref\n{len(data)}\n%%EOF\n").encode("latin-1")
 
 
 def page_cache(directory, *urls: str, text: str = "Page text", screenshot: bytes | None = None) -> CacheFileSys:

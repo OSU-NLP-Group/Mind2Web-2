@@ -1,15 +1,22 @@
 """Reading PDF files."""
 from __future__ import annotations
 
+import logging
+import threading
 from typing import Iterator, Optional, Tuple
 
-import pymupdf
+import pypdfium2
 from PIL import Image
 
 MAX_PAGES = 1000
 """Pages of a PDF that are read, which bounds the time a very long one takes."""
 MAX_IMAGE_PAGES = 50
 """Pages of a PDF that are rendered as images."""
+
+_PDFIUM = threading.Lock()
+"""Held whenever PDFium runs: it crashes the process when two threads use it at once, even on different files."""
+
+logging.getLogger("pypdfium2").setLevel(logging.ERROR)  # it warns about forms of a kind that it does not draw
 
 
 def is_pdf(data: bytes) -> bool:
@@ -22,17 +29,24 @@ def pdf_pages(data: bytes, width: int) -> Iterator[Tuple[str, Optional[Image.Ima
 
     Yields the first ``MAX_PAGES`` pages, one at a time since images of many
     pages take much memory; from page ``MAX_IMAGE_PAGES`` on, the image is
-    ``None``.  Raises an exception, of a type that depends on the damage, at a
-    page that cannot be read, or at once if ``data`` is not a readable PDF.
+    ``None``.  Raises :class:`pypdfium2.PdfiumError` at a page that cannot be
+    read, or at once if ``data`` is not a readable PDF.
     """
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
-        if not doc.is_pdf:  # PyMuPDF goes by the content, so it also opens an HTML page
-            raise ValueError("the data is not a PDF")
-        for number in range(min(MAX_PAGES, doc.page_count)):
-            page = doc.load_page(number)
-            image = None
-            if number < MAX_IMAGE_PAGES:
-                zoom = width / page.rect.width
-                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-                image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-            yield page.get_text("text"), image
+    with _PDFIUM:
+        document = pypdfium2.PdfDocument(data)
+    try:
+        with _PDFIUM:
+            document.init_forms()  # so that images show what is filled in
+            count = min(MAX_PAGES, len(document))
+        for number in range(count):
+            with _PDFIUM:
+                page = document[number]
+                text = page.get_textpage().get_text_bounded()
+                image = None
+                if number < MAX_IMAGE_PAGES:
+                    image = page.render(scale=width / page.get_width()).to_pil().convert("RGB")
+                page.close()
+            yield text.replace("\r\n", "\n").replace("\x02", "-\n"), image  # \x02 is a hyphen at the end of a line
+    finally:
+        with _PDFIUM:
+            document.close()  # and what is still open of it
