@@ -30,11 +30,16 @@ These commands evaluate the answers in [`answers/example/`](answers/example): th
 git clone https://github.com/OSU-NLP-Group/Mind2Web-2.git
 cd Mind2Web-2
 uv sync
-uv run patchright install --no-shell chromium   # the browser that captures webpages; on Linux, add --with-deps
 
+# Install the browser that captures webpages (on Linux, add --with-deps)
+uv run patchright install --no-shell chromium
+
+# Store the webpages that the answers cite
+uv run mind2web2 cache example
+
+# Score the answers
 export OPENAI_API_KEY="YOUR_OPENAI_KEY"
-uv run mind2web2 cache example                  # store the webpages that the answers cite
-uv run mind2web2 evaluate example               # score the answers
+uv run mind2web2 evaluate example
 ```
 
 The last command prints the scores and writes `eval_results/example/report.html`. Open this file in your browser to see why an answer got its score: the rubric, the cited pages, and the judge's reasoning.
@@ -63,7 +68,8 @@ The tasks are in the gated [Hugging Face dataset](https://huggingface.co/dataset
 
 ```bash
 uvx --from huggingface_hub hf auth login
-uvx --from huggingface_hub hf download osunlp/Mind2Web-2 --repo-type dataset --local-dir osunlp/Mind2Web-2
+uvx --from huggingface_hub hf download osunlp/Mind2Web-2 \
+    --repo-type dataset --local-dir osunlp/Mind2Web-2
 ```
 
 Run your agent on each task, three times for the leaderboard, and save its answers as Markdown:
@@ -88,13 +94,12 @@ uv run mind2web2 validate <agent_name>
 
 ```bash
 export OPENAI_API_KEY="YOUR_OPENAI_KEY"
-
-# Only for the 11 tasks that check distances, travel times, or addresses (2 of them in the dev set).
-# The key's Google Cloud project needs the Routes API and the Geocoding API.
 export GOOGLE_MAPS_API_KEY="YOUR_GOOGLE_MAPS_API_KEY"
 ```
 
-[Azure OpenAI and OpenAI-compatible servers](docs/evaluation.md#choosing-the-judge) work as well.
+The judge uses the OpenAI key. [Azure OpenAI and OpenAI-compatible servers](docs/evaluation.md#choosing-the-judge) work as well.
+
+Only 11 tasks need the Google Maps key, 2 of them in the dev set. They check distances, travel times, or addresses. Enable the Routes API and the Geocoding API in the key's Google Cloud project.
 
 ### 3. Cache the Cited Webpages
 

@@ -1,20 +1,18 @@
-# pyproject.toml  ── Located at the root of Mind2Web2/
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mind2web2"
 version = "0.1.0"
-description = "Mind2Web2: tools, agents and code generation utilities for web‑based reasoning benchmarks"
+description = "Evaluation toolkit of Mind2Web 2, a benchmark for agentic search systems"
 readme = "README.md"
 requires-python = ">=3.11"
-
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Boyu Gou", email = "gou.43@osu.edu" }
 ]
-
-# ── Runtime dependencies ───────────────────────────────────────────────
 dependencies = [
     "openai>=3",
     "httpx2>=2",               # the HTTP library of the openai package
@@ -32,6 +30,12 @@ dependencies = [
     "python-multipart>=0.0.22",
 ]
 
+[project.urls]
+Homepage = "https://osu-nlp-group.github.io/Mind2Web-2"
+Repository = "https://github.com/OSU-NLP-Group/Mind2Web-2"
+Paper = "https://arxiv.org/abs/2506.21506"
+Dataset = "https://huggingface.co/datasets/osunlp/Mind2Web-2"
+
 [project.scripts]
 mind2web2 = "mind2web2.cli:main"
 
@@ -41,14 +45,8 @@ dev = [
     "time-machine>=3.5.1",
 ]
 
-# ── setuptools settings ────────────────────────────────────────────────
-[tool.setuptools]
-include-package-data = true          # Include non-.py files in the package
-
 [tool.setuptools.packages.find]
-where = ["."]
 include = ["mind2web2*"]
-exclude = ["code_gen*", "InfoVisualizer*", "dataset*", "eval_scripts*", "scripts*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
