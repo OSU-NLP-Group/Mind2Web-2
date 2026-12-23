@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -165,6 +166,12 @@ def run(args: argparse.Namespace) -> int:
                   f"pass --task-list or --task to evaluate a given set of tasks.")
         if unanswered:
             print(f"Skipping {unanswered} tasks that have no answer_<k>.md files.")
+        if not os.environ.get("GOOGLE_MAPS_API_KEY"):
+            need_maps = [task_id for task_id, script in scripts.items()
+                         if "GoogleMapsTool" in script.read_text(encoding="utf-8")]
+            if need_maps:
+                print(f"GOOGLE_MAPS_API_KEY is not set, so the answers of {len(need_maps)} tasks that need Google "
+                      f"Maps will not be scored: {', '.join(need_maps)}")
         results = asyncio.run(_evaluate(args, client, scripts)) if scripts else {}
 
         unscored = 0

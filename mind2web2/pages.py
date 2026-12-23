@@ -25,26 +25,14 @@ from PIL import Image
 
 from .config import EvaluatorConfig
 from .crawl import capture_page
-from .llm_client.judge import JudgeError, JudgeUsage
+from .harness import HarnessError, raise_noted_failure
+from .llm_client.judge import JudgeUsage
 from .utils.cache_filesys import CacheFileSys, Entry
 from .utils.page_info_retrieval import BatchBrowserManager
 from .utils.pdf import MAX_IMAGE_PAGES, pdf_pages
 from .utils.url_tools import page_key, web_url
 
 TRUNCATION_MARKER = "\n… [CONTENT TRUNCATED]"
-
-
-class HarnessError(JudgeError):
-    """The evaluation environment failed while loading a page, so the answer cannot be scored now.
-
-    Raised when the browser cannot be launched, when the task's page cache
-    cannot be read or written, and for any other error that loading a page was
-    not expected to raise.  Such a failure says nothing about the answer, so it
-    must not fail the check that loaded the page.  It subclasses
-    :class:`JudgeError` so that every handler that lets a judge failure
-    propagate does the same for it: the answer is reported as not scored and
-    evaluated again on the next run.
-    """
 
 
 @dataclass(frozen=True)
@@ -71,11 +59,10 @@ class PageLoader:
     (:attr:`Entry.version <mind2web2.utils.cache_filesys.Entry.version>`, by
     page key).
 
-    A failure of the environment raises :class:`HarnessError`, is logged, and is
-    counted in ``usage.harness_failures``; after one, later loads raise it at
-    once.  ``semaphore`` bounds the live captures.  The browser is ``browser``,
-    else the one shared through :func:`shared_browser`, else one of this loader's
-    own, which :meth:`close` stops.
+    A failure of the environment raises :class:`~mind2web2.harness.HarnessError`.
+    ``semaphore`` bounds the live captures.  The browser is ``browser``, else the
+    one shared through :func:`shared_browser`, else one of this loader's own,
+    which :meth:`close` stops.
     """
 
     KEPT_PAGES = 8
@@ -106,9 +93,7 @@ class PageLoader:
         crawl or an earlier evaluation, so that an answer's result does not
         depend on when it is evaluated.
         """
-        if self.usage.harness_failures:
-            raise HarnessError("An earlier page load for this answer failed because of the evaluation "
-                               "environment; no further pages are loaded for it")
+        raise_noted_failure()
         try:
             url = web_url(url)
         except ValueError as exc:
@@ -122,7 +107,6 @@ class PageLoader:
             try:
                 page = await self._load(url)
             except Exception as exc:
-                self.usage.harness_failures += 1
                 error = f"Loading {url} failed because of the evaluation environment: {type(exc).__name__}: {exc}"
                 self.logger.error(f"{error}; the answer will not be scored", exc_info=exc)
                 raise HarnessError(error) from exc
@@ -176,7 +160,7 @@ class PageLoader:
                     split = split or len(parts) > 1
                 if size > budget and image is None:  # later pages would be cut off
                     break
-        except Exception as exc:  # pymupdf raises errors of many types
+        except Exception as exc:
             self.logger.warning(f"The PDF at {url} cannot be read beyond its first {len(texts)} pages: {exc}")
         if not texts:
             return None

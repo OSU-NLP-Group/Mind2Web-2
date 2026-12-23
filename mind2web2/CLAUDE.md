@@ -13,11 +13,14 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 - `Extractor.extract(prompt, template_class, url=None)`: from the answer, or from a page.
 - `Verifier.verify(claim, urls)`: by itself, or against the pages in `urls` until one supports it: the likeliest page first, then two, four, ... at once. Each check is decided by a majority of `EvaluatorConfig.votes`; only as many votes are requested as the leading side still needs.
 - Prompt layout: the rules (system message), then what many requests repeat (task and page, then the answer), then the claim or the instruction. Read `llm_client/CLAUDE.md` before changing the order.
-- Errors: a `JudgeContentError` fails its check (or empties its extraction) and is recorded in `JudgeUsage.rejections`. Every other error propagates, and `eval_runner` leaves the answer unscored, also if the eval script caught the error (`JudgeUsage.failed_requests` and `harness_failures`).
+- Errors: a `JudgeContentError` fails its check (or empties its extraction) and is recorded in `JudgeUsage.rejections`. Every other error propagates, and `eval_runner` leaves the answer unscored, also if the eval script caught the error.
 
 ### pages.py — The Pages the Judge Sees
-- `PageLoader.load(url)`: the page from the task's cache, or captured live and stored; `None` if its capture failed. `versions` records which capture of each page was used, and `get_summary()` puts it into the result as `pages`. The text is cut after `EvaluatorConfig.max_text_bytes`, and screenshots are split into parts that the judge reads at full scale. An error of the environment (browser, disk) raises `HarnessError`, a `JudgeError`.
+- `PageLoader.load(url)`: the page from the task's cache, or captured live and stored; `None` if its capture failed. `versions` records which capture of each page was used, and `get_summary()` puts it into the result as `pages`. The text is cut after `EvaluatorConfig.max_text_bytes`, and screenshots are split into parts that the judge reads at full scale. An error of the environment (browser, disk) raises `HarnessError`.
 - `shared_browser(manager)`: evaluators created inside it (also in asyncio tasks started inside it) capture with `manager`. `browser_for_run()` shares a new browser for its block unless one is already shared.
+
+### harness.py — Failures of the Environment
+`HarnessError`, a `JudgeError`: raise it for anything that keeps an answer from being scored and is not the answer's fault. Eval scripts may catch it, so each one is also noted for the evaluation in which it is created (`noted_failures()`); the answer is then not scored, and no more pages are loaded and no more judge requests sent for it.
 
 ### config.py — Settings That Affect Scores
 `EvaluatorConfig`: votes, text and image limits. Its defaults are recorded in every result, and a result made with other ones is not reused.

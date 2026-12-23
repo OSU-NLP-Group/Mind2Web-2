@@ -24,7 +24,8 @@ mind2web2/                   # Core Python package
 ├── metrics.py               # Leaderboard metrics (Partial Completion, Success Rate, Pass@k, Time, Answer Length)
 ├── report.py                # HTML report of an agent's results, with the evidence of each check
 ├── cli/                     # The `mind2web2` command (validate, cache, evaluate, metrics, report)
-├── api_tools/               # External API integrations (arXiv, Google Maps)
+├── harness.py               # HarnessError: failures of the environment, which leave an answer unscored
+├── api_tools/               # Services that eval scripts ask (Google Maps)
 ├── llm_client/              # The judge's client: model, prices, retries, prompt caching
 └── utils/                   # Shared utilities (caching, logging, browser, PDFs, URLs)
 
