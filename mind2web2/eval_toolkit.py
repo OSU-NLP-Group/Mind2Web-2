@@ -22,16 +22,17 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 from pydantic import BaseModel, ValidationError
 
 from .config import EvaluatorConfig
+from .harness import raise_noted_failure
 from .llm_client.base_client import LLMClient
 from .llm_client.judge import DEFAULT_JUDGE_MODEL, JudgeContentError, JudgeError, JudgeUsage
 from .llm_client.prompt_cache import end_of_prefix
-from .pages import HarnessError, Page, PageLoader, browser_for_run, shared_browser
+from .pages import Page, PageLoader, browser_for_run, shared_browser
 from .utils.cache_filesys import CacheFileSys
 from .utils.page_info_retrieval import BatchBrowserManager
 from .utils.url_tools import page_key
 
-__all__ = ["Extractor", "Verifier", "create_evaluator", "BinaryEvalResult", "EvaluatorConfig", "HarnessError",
-           "LLMClient", "browser_for_run", "shared_browser", "empty_extraction"]
+__all__ = ["Extractor", "Verifier", "create_evaluator", "BinaryEvalResult", "EvaluatorConfig", "LLMClient",
+           "browser_for_run", "shared_browser", "empty_extraction"]
 
 
 class BinaryEvalResult(BaseModel):
@@ -111,12 +112,14 @@ class BaseEvaluator:
 
         Raises :class:`JudgeError` when the request fails for good; callers let
         it propagate, like any unexpected error, so that the answer is reported
-        as not scored.  Once that has happened, the answer cannot be scored any
-        more, so its later requests raise at once without being sent, naming the
-        first failure.  A :class:`JudgeContentError` (the judge rejected what
+        as not scored.  Once that has happened, or the evaluation environment has
+        failed (:class:`~mind2web2.harness.HarnessError`), the answer cannot be scored any more, so
+        its later requests raise at once without being sent, naming the first
+        failure.  A :class:`JudgeContentError` (the judge rejected what
         this request contains) concerns only the check or extraction that sent
         it: callers record it with :meth:`_record_rejection` and go on.
         """
+        raise_noted_failure()
         if self.usage.failed_requests:
             raise JudgeError(f"An earlier judge request for this answer failed for good "
                              f"({self.usage.first_failure}); no further requests are sent for it")

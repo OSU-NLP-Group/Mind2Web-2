@@ -132,7 +132,8 @@ export AZURE_OPENAI_API_KEY="YOUR_AZURE_OPENAI_API_KEY"
 export AZURE_OPENAI_ENDPOINT_URL="YOUR_AZURE_OPENAI_ENDPOINT_URL"
 export AZURE_OPENAI_API_VERSION="2025-03-01-preview"
 
-# (Optional, but necessary for several tasks) Tool APIs for tasks that require google map APIs
+# For the 11 tasks whose eval scripts check distances, travel times, or addresses with Google Maps (2 of them in the
+# dev set): the key of a Google Cloud project in which the Routes API and the Geocoding API are enabled
 export GOOGLE_MAPS_API_KEY="YOUR_GOOGLE_MAPS_API_KEY"
 ```
 

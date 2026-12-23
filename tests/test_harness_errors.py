@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import pytest
 
 from mind2web2 import pages, results
-from mind2web2.llm_client import JudgeUsage
-from mind2web2.pages import HarnessError, browser_for_run, shared_browser
+from mind2web2.harness import HarnessError, noted_failures
+from mind2web2.pages import browser_for_run, shared_browser
 from mind2web2.utils.cache_filesys import CacheFileSys
 
 from judging import page_cache, page_loader
@@ -34,9 +35,8 @@ def test_a_page_cache_that_cannot_be_read_leaves_the_answer_unscored(tmp_path, m
     assert evaluated == []
     assert saved_results(results_root) == []
     log = answer_log(results_root)
-    assert "failed because of the evaluation environment: OSError" in log
-    if swallow_errors:  # the script carried on, so eval_runner's check of the result caught it
-        assert "page load(s) failed because of the evaluation environment" in log
+    assert ("The script caught HarnessError" in log) == swallow_errors
+    assert re.search("Not scored: HarnessError: Loading .* failed because of the evaluation environment: OSError", log)
 
 
 class UnlaunchableBrowser:
@@ -49,7 +49,7 @@ class UnlaunchableBrowser:
         self.stopped = False
         UnlaunchableBrowser.instances.append(self)
 
-    async def capture(self, url, logger, wait_until="load"):
+    async def capture(self, url, logger):
         self.captures += 1
         raise RuntimeError("Executable doesn't exist at /ms-playwright/chromium")
 
@@ -77,11 +77,11 @@ def test_a_browser_that_cannot_be_launched_leaves_the_answer_unscored(tmp_path, 
 
 def test_after_one_harness_failure_the_answer_loads_no_more_pages(tmp_path, unlaunchable_browser):
     loader = page_loader(CacheFileSys(tmp_path))
-    for _ in range(2):
-        with pytest.raises(HarnessError):
-            asyncio.run(loader.load("https://example.com/missing"))
-    assert loader.browser.captures == 1
-    assert loader.usage.harness_failures == 1
+    with noted_failures() as failures:
+        for _ in range(2):
+            with pytest.raises(HarnessError):
+                asyncio.run(loader.load("https://example.com/missing"))
+    assert (loader.browser.captures, len(failures)) == (1, 1)
 
 
 def test_browser_for_run_uses_the_shared_browser_when_there_is_one(unlaunchable_browser):
@@ -98,8 +98,9 @@ def test_browser_for_run_uses_the_shared_browser_when_there_is_one(unlaunchable_
 
 def test_a_url_that_cannot_be_parsed_is_an_unavailable_page(tmp_path):
     loader = page_loader(page_cache(tmp_path))
-    assert asyncio.run(loader.load("https://example.com]/page")) is None
-    assert loader.usage == JudgeUsage()  # not a harness failure
+    with noted_failures() as failures:
+        assert asyncio.run(loader.load("https://example.com]/page")) is None
+    assert failures == []
 
 
 def test_a_result_is_reused_only_under_the_same_pinned_evaluation_date(tmp_path, monkeypatch):

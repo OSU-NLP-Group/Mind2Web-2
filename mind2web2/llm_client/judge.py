@@ -111,10 +111,7 @@ class JudgeUsage:
     (:class:`JudgeContentError`), each as ``{"check", "url", "reason"}``: the
     operation that made the request, the page it contained (``None`` for a
     request without one), and the error message; they are not in ``requests``
-    or ``failed_requests``.  ``harness_failures`` counts the page loads that
-    failed because of the evaluation environment
-    (:class:`mind2web2.pages.HarnessError`), not because of the answer; like
-    ``failed_requests``, any of them leaves the answer unscored.
+    or ``failed_requests``.
     """
 
     requests: int = 0
@@ -127,7 +124,6 @@ class JudgeUsage:
     failed_requests: int = 0
     first_failure: str | None = None  # "<error type>: <message>" of the first failed request; not in as_dict()
     rejections: list[dict[str, Any]] = field(default_factory=list)
-    harness_failures: int = 0
 
     def record(self, tokens: dict[str, Any]) -> None:
         """Add one successful request with the token counts and served model returned by the client."""

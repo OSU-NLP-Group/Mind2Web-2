@@ -1,10 +1,10 @@
 """Mind2Web 2: evaluation of agentic search systems with an LLM judge."""
-from .api_tools import ArxivTool, GoogleMapsTool
+from .api_tools import GoogleMapsTool
 from .config import EvaluatorConfig
 from .eval_toolkit import Extractor, Verifier, create_evaluator
 from .evaluator import Evaluator
+from .harness import HarnessError
 from .llm_client import DEFAULT_JUDGE_MODEL, JudgeConfig, JudgeContentError, JudgeError, LLMClient
-from .pages import HarnessError
 from .utils import BatchBrowserManager, CacheFileSys, Capture, cleanup_logger, create_logger, load_eval_script
 from .verification_tree import AggregationStrategy, VerificationNode
 
@@ -13,7 +13,6 @@ __all__ = [
     "Evaluator",
     "AggregationStrategy",
     "VerificationNode",
-    "ArxivTool",
     "GoogleMapsTool",
     # The judge
     "LLMClient",

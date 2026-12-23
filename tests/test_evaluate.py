@@ -181,6 +181,20 @@ def run_evaluate(tmp_path, monkeypatch):
     return run
 
 
+def test_evaluate_says_at_the_start_which_tasks_lack_google_maps(tmp_path, run_evaluate, capsys, monkeypatch):
+    monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
+    script = tmp_path / "scripts" / "2025_10_23" / "t2.py"
+    script.write_text(TOY_SCRIPT.replace("    evaluator = Evaluator()\n", "    evaluator = Evaluator()\n"
+                                         "    from mind2web2 import GoogleMapsTool; GoogleMapsTool()\n"))
+    assert run_evaluate() == 1
+    out = capsys.readouterr().out
+    assert "the answers of 1 tasks that need Google Maps will not be scored: t2" in out
+    assert "t1: 2/2 answers scored" in out and "t2: 0/2 answers scored" in out
+    monkeypatch.setenv("GOOGLE_MAPS_API_KEY", "key")
+    assert run_evaluate() == 0
+    assert "Google Maps" not in capsys.readouterr().out
+
+
 def test_evaluate_scores_every_answer_and_saves_the_metrics(tmp_path, run_evaluate, capsys):
     judge_x = ("--judge-model", "judge-x", "--judge-reasoning-effort", "low")
     assert run_evaluate(*judge_x, "--max-pages", "2", "--max-llm-requests", "7") == 0

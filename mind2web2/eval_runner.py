@@ -13,8 +13,9 @@ from tqdm import tqdm
 
 from . import results
 from .config import EvaluatorConfig
+from .harness import noted_failures
 from .llm_client.judge import DEFAULT_JUDGE_MODEL, JudgeError
-from .pages import HarnessError, browser_for_run
+from .pages import browser_for_run
 from .submission import answer_run, list_answer_files, metadata_path
 from .utils.cache_filesys import CacheFileSys
 from .utils.load_eval_script import load_eval_script
@@ -111,7 +112,8 @@ async def _eval_one_answer(
 
     result = None
     try:
-        with logging_to(logger):  # the package's own logging during this evaluation goes to the answer's log
+        # The package's own logging during this evaluation goes to the answer's log
+        with logging_to(logger), noted_failures() as failures:
             answer_bytes = answer_path.read_bytes()
             answer_text = answer_bytes.decode("utf-8")
             model = _judge_model(client)
@@ -130,14 +132,13 @@ async def _eval_one_answer(
                 model=model,
             )
 
-            # A judge request that failed for good leaves the score undetermined, even if
-            # the eval script caught the error and carried on.
+            # A judge request that failed for good, or a failure of the environment, leaves the
+            # score undetermined, even if the eval script caught the error and carried on.
+            if failures:
+                raise failures[0]
             usage = result.get("judge_usage") or {}
             if usage.get("failed_requests", 0):
                 raise JudgeError(f"{usage['failed_requests']} judge request(s) failed; the answer is not scored")
-            if usage.get("harness_failures", 0):
-                raise HarnessError(f"{usage['harness_failures']} page load(s) failed because of the evaluation "
-                                   f"environment; the answer is not scored")
             result["answer_sha256"] = hashlib.sha256(answer_bytes).hexdigest()  # what the result scored
             result["eval_script_sha256"] = script_sha256  # the script that scored it
             result["evaluator_config"] = EvaluatorConfig().as_dict()  # the defaults the script ran with

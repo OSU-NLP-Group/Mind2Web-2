@@ -1,24 +1,7 @@
-# api_tools — External API Integrations
+# api_tools — Services That Eval Scripts Ask
 
-Tools for interacting with external services during evaluation. These are used by eval scripts that need data beyond what's in the cached webpages.
-
-## Modules
-
-### tool_arxiv.py — ArXiv Paper Lookup
-`ArxivTool` wraps the `arxiv` Python library:
-- `is_arxiv_pdf_link(link)`: Check if URL is an arXiv PDF
-- `get_arxiv_id_from_pdf_link(link)`: Extract arXiv ID from URL
-- `search_arxiv_by_id(id)`: Async search by arXiv ID
-- `search_arxiv_by_title(title)`: Async search by title
-- Uses `asyncio.to_thread()` for the synchronous arxiv library
-
-### tool_googlemap.py — Google Maps Geocoding & Routing
-`GoogleMapsTool` wraps the `googlemaps` Python client:
-- `get_city_name(address, level)`: Geocode address to city/sublocality name
-- `get_address_information(address)`: Full geocoding result
-- `calculate_distance(addr1, addr2, mode)`: Driving/walking/transit distance in meters
-- `calculate_travel_time(addr1, addr2, mode)`: Travel time in seconds
-- Requires `GOOGLE_MAPS_API_KEY` env var
-
-## Usage Context
-Eval scripts that need Google Maps or arXiv data use these tools; the framework itself does not.
+### tool_googlemap.py — Google Maps
+`GoogleMapsTool`: `calculate_distance()` and `calculate_travel_time()` between two addresses (Routes API), `get_address_information()` and `get_city_name()` of an address (Geocoding API). It reads the key from `GOOGLE_MAPS_API_KEY`.
+- For an unknown address, or without a route, a method returns a message instead of a number or name. Scripts test the type of the result, so keep that.
+- When Google cannot be asked (no or a refused key, an API that is not enabled, no quota, an outage), it raises `HarnessError`. The released scripts catch every exception of these calls and fail the check; the answer stays unscored nevertheless, since each `HarnessError` is noted (`harness.py`).
+- It uses the Routes API because Google does not let new projects enable the older Directions API.
