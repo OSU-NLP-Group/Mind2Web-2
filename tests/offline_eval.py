@@ -11,8 +11,10 @@ Policies control what the fake judge returns:
 ``all_true``
     Every verification passes; list-typed extraction fields get 2 items.
 ``hash``
-    A verification passes unless the SHA-256 of its request messages is divisible
-    by 3, which yields a stable mix of passes and failures; lists get 2 items.
+    A verification passes unless the SHA-256 of what it asks (the claim, the
+    additional instruction, and the URL of the page, but not the page or the
+    rules) is divisible by 3, which yields a mix of passes and failures that
+    stays the same when the prompts change; lists get 2 items.
 ``empty``
     Every list-typed extraction field is empty; verifications pass.  Exercises
     the "answer provided nothing" paths, e.g. padding loops.
@@ -40,6 +42,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import sys
 import traceback
 import types
@@ -52,6 +55,8 @@ from zoneinfo import ZoneInfo
 import time_machine
 from PIL import Image
 from pydantic import BaseModel
+
+from mind2web2.llm_client import DEFAULT_JUDGE_MODEL
 
 POLICIES = ("all_true", "hash", "empty", "long")
 LIST_LENGTHS = {"all_true": 2, "hash": 2, "empty": 0, "long": 12}
@@ -147,8 +152,17 @@ def synthesize(model: type[BaseModel], list_len: int, depth: int = 0, index: int
 # Fakes passed to evaluate_answer                                             #
 # --------------------------------------------------------------------------- #
 
+def _asked(request: dict[str, Any]) -> str:
+    """What sets a request apart from the others about its page and answer: its last part, and the page's URL."""
+    content = request["messages"][-1]["content"]
+    if isinstance(content, str):
+        return content
+    page = re.search(r"<webpage_url>.*?</webpage_url>", content[0]["text"], re.DOTALL)
+    return content[-1]["text"] + (page.group() if page else "")
+
+
 class FakeLLMClient:
-    """Stands in for ``LLMClient(..., is_async=True)``; answers from the policy.
+    """Stands in for ``LLMClient``; answers from the policy.
 
     Records the model name of every request in ``models_requested``.  Like the
     real client, it returns ``(result, tokens)`` when called with ``count_token=True``.
@@ -173,7 +187,7 @@ class FakeLLMClient:
 
     def _answer(self, kwargs: dict[str, Any]) -> Any:
         response_format = kwargs.get("response_format")
-        request_text = json.dumps(kwargs.get("messages", []), sort_keys=True, default=str)
+        request_text = _asked(kwargs)
         if response_format is None:
             return "offline text response"
         fields = response_format.model_fields
@@ -184,9 +198,6 @@ class FakeLLMClient:
             if field.annotation is bool:
                 object.__setattr__(instance, name, self._verdict(request_text + name))
         return instance
-
-    def response(self, **kwargs: Any) -> Any:
-        raise RuntimeError("Eval scripts are expected to use the async client")
 
 
 class SyntheticCache:
@@ -272,7 +283,7 @@ def render_result(final_score: float, tree: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-async def run_script(script: Path, policy: str, answer: str, model: str = "o4-mini") -> dict:
+async def run_script(script: Path, policy: str, answer: str, model: str = DEFAULT_JUDGE_MODEL) -> dict:
     """Run one eval script with fakes, at :data:`FROZEN_NOW`, and return its canonical result.
 
     Returns ``{"ok": True, "final_score", "tree", "llm_calls", "models_requested"}``
@@ -281,7 +292,6 @@ async def run_script(script: Path, policy: str, answer: str, model: str = "o4-mi
     import mind2web2
     from mind2web2 import api_tools
     from mind2web2.api_tools import tool_googlemap
-    from mind2web2.eval_runner import DualSemaphore
     from mind2web2.utils.load_eval_script import load_eval_script
 
     # Scripts import the tool at load time, from any of the modules that export it
@@ -298,7 +308,7 @@ async def run_script(script: Path, policy: str, answer: str, model: str = "o4-mi
             result = await evaluate_answer(
                 client=client, answer=answer, agent_name="offline", answer_name="answer_1.md",
                 cache=SyntheticCache(), logger=logger, model=model,
-                semaphore=DualSemaphore(asyncio.Semaphore(10), asyncio.Semaphore(30)),
+                semaphore=asyncio.Semaphore(10),
             )
         tree = result["eval_breakdown"][0]["verification_tree"]
         return {
@@ -331,7 +341,7 @@ def main() -> None:
     parser.add_argument("--policy", choices=POLICIES, required=True)
     parser.add_argument("--answers-dir", type=Path, default=None,
                         help="Directory laid out as <task_id>/answer_1.md")
-    parser.add_argument("--model", default="o4-mini")
+    parser.add_argument("--model", default=DEFAULT_JUDGE_MODEL)
     args = parser.parse_args()
     answer = answer_for(args.script, args.answers_dir)
     with contextlib.redirect_stdout(sys.stderr):  # keep stdout for the result

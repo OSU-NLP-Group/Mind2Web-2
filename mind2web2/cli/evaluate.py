@@ -44,10 +44,11 @@ import sys
 from pathlib import Path
 
 from . import _common
-from ..eval_runner import ScriptsNotFound, evaluate_tasks, resolve_scripts_dir
-from ..eval_toolkit import shared_browser
-from ..llm_client import DEFAULT_JUDGE_MODEL, DEFAULT_JUDGE_REASONING_EFFORT, JudgeConfig, LLMClient
+from ..eval_runner import DEFAULT_MAX_CONCURRENT_ANSWERS, ScriptsNotFound, evaluate_tasks, resolve_scripts_dir
+from ..llm_client import DEFAULT_JUDGE_MODEL, JudgeConfig, LLMClient
+from ..llm_client.base_client import DEFAULT_MAX_CONCURRENT_REQUESTS
 from ..metrics import collect_records, compute_metrics, format_report, save_metrics
+from ..pages import shared_browser
 from ..report import write_report
 from ..submission import TaskInfo, list_answer_files
 from ..utils.logging_setup import close_run_logging, configure_run_logging
@@ -90,8 +91,7 @@ def register(subparsers) -> None:
                             "(default: %(default)s).")
     judge.add_argument("--judge-reasoning-effort", default=None,
                        help="reasoning_effort sent with every judge request, for reasoning models "
-                            f"(default: {DEFAULT_JUDGE_REASONING_EFFORT!r} for {DEFAULT_JUDGE_MODEL}, "
-                            "the model's own default for any other model).")
+                            f"(default: not sent, so the model's own default, which is medium for {DEFAULT_JUDGE_MODEL}).")
     judge.add_argument("--judge-temperature", type=float, default=None,
                        help="temperature sent with every judge request, for non-reasoning models "
                             "(default: not sent).")
@@ -100,13 +100,11 @@ def register(subparsers) -> None:
                             "(default: $OPENAI_BASE_URL, else the OpenAI API).")
 
     runtime = parser.add_argument_group("runtime")
-    runtime.add_argument("--max-tasks", type=_common.positive_int, default=3,
-                         help="Tasks evaluated at once (default: %(default)s).")
-    runtime.add_argument("--max-answers", type=_common.positive_int, default=3,
-                         help="Answers of one task evaluated at once (default: %(default)s).")
+    runtime.add_argument("--max-answers", type=_common.positive_int, default=DEFAULT_MAX_CONCURRENT_ANSWERS,
+                         help="Answers evaluated at once, across the run (default: %(default)s).")
     runtime.add_argument("--max-pages", type=_common.positive_int, default=5,
                          help="Pages captured live at once, across the run (default: %(default)s).")
-    runtime.add_argument("--max-llm-requests", type=_common.positive_int, default=30,
+    runtime.add_argument("--max-llm-requests", type=_common.positive_int, default=DEFAULT_MAX_CONCURRENT_REQUESTS,
                          help="Judge requests in flight at once (default: %(default)s).")
     runtime.add_argument("--headless", action="store_true",
                          help="Capture live pages in a browser without a window.")
@@ -150,7 +148,8 @@ def run(args: argparse.Namespace) -> int:
     judge = JudgeConfig(model=args.judge_model, reasoning_effort=args.judge_reasoning_effort,
                         temperature=args.judge_temperature)
     try:
-        client = LLMClient(provider=args.llm_provider, is_async=True, base_url=args.judge_base_url, judge=judge)
+        client = LLMClient(args.llm_provider, judge, base_url=args.judge_base_url,
+                           max_concurrent_requests=args.max_llm_requests)
     except Exception as exc:
         print(f"Cannot create the {args.llm_provider} judge client: {exc}", file=sys.stderr)
         return 2
@@ -186,6 +185,10 @@ def run(args: argparse.Namespace) -> int:
             end = f"Every answer has a result. The run's log: {run_log}.log"
         print(end)
         log.info(end, extra={"console": False})
+        if client.usage.requests:
+            spent = f"Judge: {client.usage.summary(judge.model)}"
+            print(spent)
+            log.info(spent, extra={"console": False})
 
         if scripts and not args.tasks:
             _report_metrics(args, tasks)
@@ -202,9 +205,8 @@ async def _evaluate(args: argparse.Namespace, client: LLMClient, scripts: dict[s
         with shared_browser(browser):
             return await evaluate_tasks(
                 client, args.agent, scripts, answer_dir=args.answers_dir, cache_dir=args.cache_dir,
-                output_dir=args.results_dir, overwrite=args.overwrite, max_concurrent_tasks=args.max_tasks,
-                max_concurrent_answers=args.max_answers, webpage_semaphore=asyncio.Semaphore(args.max_pages),
-                llm_semaphore=asyncio.Semaphore(args.max_llm_requests),
+                output_dir=args.results_dir, overwrite=args.overwrite, max_concurrent_answers=args.max_answers,
+                max_live_pages=args.max_pages,
             )
     finally:
         await browser.stop()

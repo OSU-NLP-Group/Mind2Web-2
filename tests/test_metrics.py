@@ -69,7 +69,7 @@ def test_success_tolerates_float_rounding():
 
 
 def test_metrics_match_hand_computed_values(tmp_path):
-    answers_root, results_root = build_submission(tmp_path, judge="gpt-6-luna")
+    answers_root, results_root = build_submission(tmp_path, judge="judge-x")
     records, num_runs = collect_records(AGENT, [t.task_id for t in TASKS], answers_root, results_root)
     assert num_runs == 3
     metrics = compute_metrics(records, TASKS, num_runs, AGENT, task_list=Path("split.csv"))
@@ -129,7 +129,7 @@ def test_answer_copies_next_to_results_replace_a_missing_answers_dir(tmp_path):
 
 
 def test_leaderboard_entry_needs_a_task_list_three_runs_and_one_recorded_judge(tmp_path):
-    answers_root, results_root = build_submission(tmp_path, judge="gpt-6-luna")
+    answers_root, results_root = build_submission(tmp_path, judge="judge-x")
     split = Path("split.csv")
 
     def metrics(task_ids: list[str], task_list: Path | None, num_runs: int | None = None) -> dict:
@@ -171,13 +171,13 @@ def test_metrics_count_configured_and_served_judge_models(tmp_path):
         write_result(results_root, task, run, 1.0, "20260103_120000",
                      judge={"model": model}, judge_usage={"served_models": served})
 
-    judged("t1", 1, "gpt-6-luna", {"gpt-6-luna-2026-05-01": 40})
-    judged("t1", 2, "gpt-6-luna", {"gpt-6-luna-2026-08-01": 38})
+    judged("t1", 1, "judge-x", {"judge-x-2026-05-01": 40})
+    judged("t1", 2, "judge-x", {"judge-x-2026-08-01": 38})
     records, num_runs = collect_records(AGENT, ["t1"], answers_root, results_root)
     metrics = compute_metrics(records, [TaskInfo("t1")], num_runs, AGENT)
 
-    assert metrics["judge_models"] == {"gpt-6-luna": 2, "unknown": 1}
-    assert metrics["served_models"] == {"gpt-6-luna-2026-05-01": 1, "gpt-6-luna-2026-08-01": 1}
+    assert metrics["judge_models"] == {"judge-x": 2, "unknown": 1}
+    assert metrics["served_models"] == {"judge-x-2026-05-01": 1, "judge-x-2026-08-01": 1}
     report = format_report(metrics)
     assert "results come from different judge models" in report
     assert "different models serving the judge requests" in report
@@ -191,7 +191,7 @@ def test_latest_result_is_chosen_by_timestamp(tmp_path):
 
 
 def test_metrics_command_prints_report_and_saves_json(tmp_path, capsys):
-    answers_root, results_root = build_submission(tmp_path, judge="gpt-6-luna")
+    answers_root, results_root = build_submission(tmp_path, judge="judge-x")
     task_list = tmp_path / "split.csv"
     task_list.write_text("task_id,task_description,domain,subdomain\n"
                          "t1,d,A,x\nt2,d,A,x\nt3,d,B,y\n")

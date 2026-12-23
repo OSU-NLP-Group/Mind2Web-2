@@ -25,12 +25,12 @@ All network calls are asynchronous (`httpx`), bounded in time, and never block t
 
 **`is_pdf(url)`**: true when the URL looks like a PDF (`.pdf` suffix and path or query patterns such as `arxiv.org/pdf/`; no network). Otherwise one streamed GET, bounded by 10 s, checks for a PDF `Content-Type` or the `%PDF-` signature in the first KiB. Network errors and timeouts count as "not a PDF".
 
-**`PDFParser`**:
-- `fetch(url)` → the PDF bytes, or `None` unless the response body starts with `%PDF-`, so that an HTML page behind a PDF-looking URL is loaded in the browser instead. arXiv URLs are retried on `export.arxiv.org`. A download is abandoned after 60 s or beyond 100 MB.
-- `extract(source)`: a URL, file path, or bytes → `(images_b64_list, text)`, or `(None, None)` when the PDF cannot be obtained or parsed. Renders up to 50 pages as JPEG and extracts the text of up to 100 pages with PyMuPDF, in a worker thread.
+**`download_pdf(url)`**: `(bytes, final_url)`, or `None` unless the response is a PDF, so that an HTML page behind a PDF-looking URL is loaded in the browser instead. arXiv URLs are tried again on `export.arxiv.org`. A download is abandoned after 60 s or beyond 100 MB.
+
+**`pdf_pages(data, width)`**: yields the text of each page (up to 1000) with an image of it (up to 50). It is synchronous, so run it in a worker thread.
 
 ## Usage Context
 These tools are primarily used in:
-- `eval_toolkit.py`'s `BaseEvaluator.get_page_info()` for PDF detection + parsing
+- `pages.py`, for PDF detection, download, and reading
 - `crawl.py` for pre-caching PDF content
 - Individual eval scripts that need Google Maps or arXiv data

@@ -37,7 +37,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from tqdm import tqdm
 
-from .api_tools.tool_pdf import PDFParser, is_pdf
+from .api_tools.tool_pdf import download_pdf, is_pdf
 from .submission import list_answer_files
 from .utils.cache_filesys import CacheFileSys, page_form
 from .utils.page_info_retrieval import BatchBrowserManager, Capture
@@ -89,7 +89,6 @@ def cited_pages(answers_root: Path, agent: str, task_id: str) -> Dict[str, List[
 async def crawl_one_page(
         url: str,
         cache: CacheFileSys,
-        pdf_parser: PDFParser,
         browser_manager: BatchBrowserManager,
         logger: Logger,
         retry_failed: bool = False,
@@ -123,7 +122,7 @@ async def crawl_one_page(
         url = remove_utm_parameters(url)
         failed: List[Tuple[str, Capture]] = []
         for spelling in dict.fromkeys([url, *map(remove_utm_parameters, variants)]):
-            capture = await _store_page(spelling, cache, pdf_parser, browser_manager, logger)
+            capture = await _store_page(spelling, cache, browser_manager, logger)
             if capture is None:
                 if failed:
                     logger.info(f"Stored {url} from its spelling {spelling}")
@@ -138,8 +137,8 @@ async def crawl_one_page(
         return "error"
 
 
-async def _store_page(url: str, cache: CacheFileSys, pdf_parser: PDFParser,
-                      browser_manager: BatchBrowserManager, logger: Logger) -> Optional[Capture]:
+async def _store_page(url: str, cache: CacheFileSys, browser_manager: BatchBrowserManager,
+                      logger: Logger) -> Optional[Capture]:
     """Store the PDF that ``url`` serves, or else its capture in the browser.
 
     The page is stored under ``url``, with the URL it was served at after
@@ -150,9 +149,8 @@ async def _store_page(url: str, cache: CacheFileSys, pdf_parser: PDFParser,
     logger.info(f"Crawling {url}")
     if await is_pdf(url):
         await asyncio.sleep(0.2 * random.random())
-        pdf_bytes, final_url = await pdf_parser.fetch_with_final_url(url)
-        if pdf_bytes is not None:
-            await asyncio.to_thread(cache.put_pdf, url, pdf_bytes, final_url)
+        if (downloaded := await download_pdf(url)) is not None:
+            await asyncio.to_thread(cache.put_pdf, url, *downloaded)
             return None
         logger.info(f"{url} did not return a PDF; loading it in the browser")
     capture = await browser_manager.capture(url, logger)
@@ -221,7 +219,6 @@ async def cache_answers(
         reports[task_id].urls = len(cited)
         pages[task_id] = cited
 
-    pdf_parser = PDFParser()
     outcomes: Dict[Tuple[str, str], str] = {}
     url_slots = asyncio.Semaphore(max_concurrent_urls)
 
@@ -230,7 +227,7 @@ async def cache_answers(
             async def crawl(job: Tuple[str, str]) -> None:
                 task_id, url = job
                 async with url_slots:
-                    outcomes[job] = await crawl_one_page(url, caches[task_id], pdf_parser, browser, logger,
+                    outcomes[job] = await crawl_one_page(url, caches[task_id], browser, logger,
                                                          retry_failed=retry, variants=pages[task_id].get(url, ()))
                 bar.update(1)
 

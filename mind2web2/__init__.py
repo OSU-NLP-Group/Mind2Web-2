@@ -1,56 +1,37 @@
+"""Mind2Web 2: evaluation of agentic search systems with an LLM judge."""
+from .api_tools import ArxivTool, GoogleMapsTool
+from .config import EvaluatorConfig
+from .eval_toolkit import Extractor, Verifier, create_evaluator
 from .evaluator import Evaluator
-from .verification_tree import VerificationNode, AggregationStrategy
-from .utils.cache_filesys import CacheFileSys
-from .eval_toolkit import create_evaluator, Extractor, Verifier, EvaluatorConfig, HarnessError
-from .llm_client.base_client import LLMClient
-
-# Import from subpackages for convenience
-from .api_tools import ArxivTool, GoogleMapsTool, PDFParser
-from .llm_client import JudgeConfig, JudgeError, JudgeContentError, DEFAULT_JUDGE_MODEL
-from .utils import (
-    create_logger, cleanup_logger,
-    BatchBrowserManager, Capture,
-    load_eval_script,
-    normalize_url_markdown, text_dedent, strip_extension,
-    encode_image, encode_image_buffer,
-    extract_doc_description, extract_doc_description_from_frame,
-)
+from .llm_client import DEFAULT_JUDGE_MODEL, JudgeConfig, JudgeContentError, JudgeError, LLMClient
+from .pages import HarnessError
+from .utils import BatchBrowserManager, CacheFileSys, Capture, cleanup_logger, create_logger, load_eval_script
+from .verification_tree import AggregationStrategy, VerificationNode
 
 __all__ = [
-    # Core evaluation components
+    # What eval scripts use
     "Evaluator",
-    "VerificationNode", 
     "AggregationStrategy",
-    "CacheFileSys",
-    "create_evaluator",
-    "Extractor",
-    "Verifier",
-    "EvaluatorConfig",
-    "LLMClient",
-    
-    # API tools
+    "VerificationNode",
     "ArxivTool",
     "GoogleMapsTool",
-    "PDFParser",
-    
-    # LLM clients
+    # The judge
+    "LLMClient",
     "JudgeConfig",
-    "JudgeError",
-    "JudgeContentError",
-    "HarnessError",
     "DEFAULT_JUDGE_MODEL",
-    
-    # Utilities
+    "EvaluatorConfig",
+    "Extractor",
+    "Verifier",
+    "create_evaluator",
+    # Errors that leave an answer unscored, and the one that fails a single check
+    "JudgeError",
+    "HarnessError",
+    "JudgeContentError",
+    # Pages, logs, and scripts
+    "BatchBrowserManager",
+    "CacheFileSys",
+    "Capture",
     "create_logger",
     "cleanup_logger",
-    "BatchBrowserManager",
-    "Capture",
     "load_eval_script",
-    "normalize_url_markdown",
-    "text_dedent",
-    "strip_extension",
-    "encode_image",
-    "encode_image_buffer",
-    "extract_doc_description",
-    "extract_doc_description_from_frame",
 ]

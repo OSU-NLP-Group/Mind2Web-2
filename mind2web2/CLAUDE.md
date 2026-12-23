@@ -4,53 +4,32 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 
 ## Module Responsibilities
 
-### evaluator.py — High-Level Evaluation Orchestrator
-The `Evaluator` class is the primary API that task-specific eval scripts interact with. It provides:
-- `initialize()`: Sets up the verification tree root, creates Extractor + Verifier instances
-- `extract()`: Routes extraction to either answer-based or URL-based extraction
-- `verify()`: Routes verification based on source type (none, single URL, multiple URLs)
-- `batch_verify()`: Parallel verification of multiple claims
-- `add_custom_node()` / `add_parallel()` / `add_sequential()` / `add_leaf()`: Build the verification tree
-- `get_summary()`: Returns the final evaluation result dict
+### evaluator.py — The API of Eval Scripts
+`Evaluator`: one per answer. `initialize()` creates the rubric tree and the extractor and verifier; `add_parallel()` / `add_sequential()` / `add_leaf()` / `add_custom_node()` build the tree; `extract()` and `verify()` / `batch_verify()` ask the judge; `get_summary()` returns the result.
+- `verify()` skips a node, without asking the judge, once a leaf it depends on has failed: one below a critical sibling (of the node or of an ancestor), below an earlier sibling under a sequential parent, or below an `extra_prerequisites` node.
+- The released eval scripts call these methods, so names, parameters, and the fields of the result must keep working. `tests/test_eval_scripts_offline.py --eval-scripts-dir` checks a whole script release.
 
-**Key patterns:**
-- Automatic sequential dependency detection: nodes in `SEQUENTIAL` parents auto-skip if predecessors fail
-- Critical node gating: if a `critical=True` sibling fails, dependent nodes are skipped
-- Thread-safe unique ID generation for nodes
+### eval_toolkit.py — Extractor & Verifier
+- `Extractor.extract(prompt, template_class, url=None)`: from the answer, or from a page.
+- `Verifier.verify(claim, urls)`: by itself, or against the pages in `urls` until one supports it: the likeliest page first, then two, four, ... at once. Each check is decided by a majority of `EvaluatorConfig.votes`; only as many votes are requested as the leading side still needs.
+- Prompt layout: the rules (system message), then what many requests repeat (task and page, then the answer), then the claim or the instruction. Read `llm_client/CLAUDE.md` before changing the order.
+- Errors: a `JudgeContentError` fails its check (or empties its extraction) and is recorded in `JudgeUsage.rejections`. Every other error propagates, and `eval_runner` leaves the answer unscored, also if the eval script caught the error (`JudgeUsage.failed_requests` and `harness_failures`).
 
-### eval_toolkit.py — Extractor & Verifier (LLM-Powered)
-Two classes that do the actual LLM-based work:
+### pages.py — The Pages the Judge Sees
+- `PageLoader.load(url)`: the page from the task's cache, or captured live and stored; `None` if its capture failed. The text is cut after `EvaluatorConfig.max_text_bytes`, and screenshots are split into parts that the judge reads at full scale. An error of the environment (browser, disk) raises `HarnessError`, a `JudgeError`.
+- `shared_browser(manager)`: evaluators created inside it (also in asyncio tasks started inside it) capture with `manager`. `browser_for_run()` shares a new browser for its block unless one is already shared.
 
-**`Extractor`**: Extracts structured info from answer text or webpage content
-- `simple_extract()`: From the answer markdown
-- `extract_from_url()`: From a webpage (fetches text + screenshot, passes to LLM)
+### config.py — Settings That Affect Scores
+`EvaluatorConfig`: votes, text and image limits. Its defaults are recorded in every result, and a result made with other ones is not reused.
 
-**`Verifier`**: Verifies claims as true/false using LLM
-- `simple_verify()`: Factual/logical check without external evidence
-- `verify_by_url()`: Check claim against a single webpage
-- `verify_by_urls()`: Check claim against multiple URLs (first-success short-circuit)
-- Uses majority vote (default 3 trials) for robustness
-
-**`BaseEvaluator`**: Shared parent with page retrieval, image processing, LLM call management. `get_page_info()` gives the judge a page's text, cut off after 100,000 tokens (`truncate_to_tokens()`, counted in `o200k_base`), and its screenshots (for a PDF, one per page, up to 50), each scaled down to at most 1100 pixels wide and split into parts of at most 2000 pixels that overlap by 100 pixels, at most 5 per screenshot (`split_screenshot()`; limits in `EvaluatorConfig`); a 1100 x 2000 part is not scaled down further by OpenAI's models at `detail: "high"`. A screenshot that cannot be processed is left out. `call_llm_with_semaphore()` records each judge request in the answer's `JudgeUsage` (shared by Extractor and Verifier). A `JudgeError` is never converted into a failed verification or an empty extraction; it propagates, and `eval_runner` refuses to save a result for an answer with any failed judge request. Its subclass `JudgeContentError` (the judge rejected the request's content) is handled differently: the check fails (a failed vote under majority voting, empty values for an extraction), `JudgeUsage.rejections` records it, and the answer is scored. A request that exceeds the judge's context length (`ContextLengthError`) is first sent again with the page text cut to half its tokens (or half its budget, if smaller), up to twice. When the tokenizer, the browser, or the page cache fails while a page loads, `get_page_info()` raises `HarnessError` (a `JudgeError` subclass, so it propagates the same way) and counts it in `JudgeUsage.harness_failures`, which `eval_runner` also refuses to save; a URL that cannot be parsed is an unavailable page. Cached pages are read in a worker thread.
-
-**`create_evaluator()`**: Factory function to create paired Extractor + Verifier instances
-
-**`shared_browser(manager)`**: A context manager that makes every evaluator created inside it (also in asyncio tasks started inside it) use `manager` for live captures. Without it, an evaluator creates its own browser and `Evaluator.close()` stops it; a shared or passed-in browser is stopped by whoever created it. **`browser_for_run(max_concurrent_pages=5)`**: an async context manager that shares a new browser for its block, stopped at its end, unless one is already shared; `eval_runner.evaluate_task()` and `evaluate_tasks()` run inside it.
-
-### verification_tree.py — Rubric Tree Data Structure
-`VerificationNode` (Pydantic model) with:
-- Binary leaf scores (0.0 or 1.0)
-- `AggregationStrategy.PARALLEL`: gate-then-average (critical nodes gate, soft nodes averaged)
-- `AggregationStrategy.SEQUENTIAL`: short-circuit on first failure
-- `compute_score(mutate=True)`: Recursive score computation with write-back
-- `evidence`: on each leaf that `Evaluator.verify` checked, the claim, its sources, one record per judgment (URL, verdict, votes, reasoning, or a note when no judgment counted), and `skipped_because` or `error`; `None` on aggregating and custom nodes. It never affects the score
+### verification_tree.py — Rubric Tree
+`VerificationNode` and `compute_score()`, whose docstring defines how scores combine. `evidence` on a verified leaf holds the claim, its sources, and one record per check; it never affects the score.
 
 ### eval_runner.py — Async Execution Engine
 - `resolve_scripts_dir(root, version)`: The eval-script version directory to run: `version` if given, else the newest dated (`YYYY_MM_DD`) subdirectory, else the only one; raises `ScriptsNotFound` listing the available versions
-- `evaluate_tasks()`: Evaluates several tasks, a few at a time, with shared semaphores
+- `evaluate_tasks()`: Evaluates several tasks with one limit on the answers evaluated at once, one browser, and one progress bar
 - `evaluate_task()`: Evaluates the `answer_<k>.md` files of one task (loads eval script, manages cache, runs answers concurrently) and keeps a copy of each answer and its `.meta.json` next to its results. It reuses an answer's latest result only when the result records the same answer (SHA-256 of the file), the same judge configuration, the same eval script (SHA-256), the same default `EvaluatorConfig` settings, the same `results.SCORING_VERSION`, and the same value of `MIND2WEB2_EVAL_DATE` (`results.EVAL_DATE_VARIABLE`, recorded as `eval_date`; the date that date-dependent eval scripts take as today); raise `SCORING_VERSION` in any framework change that can change scores without changing a script or an `EvaluatorConfig` default; changes to cached pages are not detected; before evaluating an answer again it moves the earlier results to `results/superseded/`
 - `_eval_one_answer()`: Evaluates a single answer file
-- `DualSemaphore`: Wrapper holding both webpage and LLM semaphores
 
 ### crawl.py — Caching the Pages Answers Cite
 - `cited_pages()`: The URLs in a task's answers (`url_tools.regex_find_urls`), with the spellings of one page grouped (`group_url_variants`, by `cache_filesys.page_form`, the form the Cache Manager also keeps one pending entry per: spellings that differ in letter case stay apart, and so does `?q=C%23` from `?q=C`), `https` spellings first, then the shortest
@@ -71,7 +50,7 @@ One module per subcommand (`validate`, `cache`, `evaluate`, `metrics`, `report`)
 ```
 mind2web2 evaluate (cli/evaluate.py)
   → eval_runner.resolve_scripts_dir() → the eval-script version directory
-  → eval_runner.evaluate_tasks(), inside eval_toolkit.shared_browser()
+  → eval_runner.evaluate_tasks(), inside pages.shared_browser()
     → eval_runner.evaluate_task(), per task
       → load_eval_script() → dynamically load per-task evaluate_answer()
       → _eval_one_answer(), per answer
@@ -84,6 +63,6 @@ mind2web2 evaluate (cli/evaluate.py)
 ## Eval Script Contract
 Each task's eval script must define:
 ```python
-async def evaluate_answer(client, answer, agent_name, answer_name, cache, semaphore, logger, model="o4-mini") -> dict
+async def evaluate_answer(client, answer, agent_name, answer_name, cache, semaphore, logger, model) -> dict
 ```
-It typically creates an `Evaluator`, builds a verification tree, runs extractions/verifications, and returns `evaluator.get_summary()`. `eval_runner` always passes `model` (the configured judge model), so the default in the signature is not used.
+It typically creates an `Evaluator`, builds a verification tree, runs extractions/verifications, and returns `evaluator.get_summary()`. `eval_runner` passes the configured judge's name as `model`; the default in a released script's signature (`"o4-mini"`) is not used. `semaphore` bounds the pages captured live at once.

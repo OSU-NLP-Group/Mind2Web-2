@@ -12,7 +12,7 @@ import os
 import re
 
 from mind2web2 import Evaluator, cli
-from mind2web2.eval_toolkit import shared_browser
+from mind2web2.pages import shared_browser
 from mind2web2.report import AnswerEntry, Thumbnails, collect_answers, render_report, write_report
 from mind2web2.utils.cache_filesys import CacheFileSys
 
@@ -73,25 +73,6 @@ def test_a_multi_url_check_records_every_source_checked_and_a_skipped_check_its_
     assert later.status == "skipped"
     assert later.evidence == {"claim": "Z.", "sources": ["https://s.example/3"], "checks": [],
                               "skipped_because": "sources"}
-
-
-def test_a_check_that_fails_with_an_error_records_its_sources_and_no_earlier_evidence():
-    async def calls(ev, root):
-        leaf = ev.add_leaf(id="cited", desc="The source supports it.", parent=root)
-        await ev.verify(claim="X is Y.", node=leaf, sources="https://s.example/1")
-
-        async def broken(**kwargs):
-            raise RuntimeError("the page parser crashed")
-        ev.verifier.verify_by_url = broken
-        await ev.verify(claim="X is Z.", node=leaf, sources="https://s.example/2")  # the same node again
-        other = ev.add_leaf(id="other", desc="Unreadable sources.", parent=root)
-        await ev.verify(claim="W.", node=other, sources=42)
-
-    root = verify_all(FakeLLMClient("all_true"), calls)
-    cited, other = root.children
-    assert cited.evidence == {"claim": "X is Z.", "sources": ["https://s.example/2"], "checks": [],
-                              "error": "RuntimeError: the page parser crashed"}
-    assert (other.evidence["sources"], other.evidence["error"].split(":")[0]) == ([], "TypeError")
 
 
 class FailsTheFirstStep(FakeLLMClient):

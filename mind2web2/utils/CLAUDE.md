@@ -67,5 +67,3 @@ Every log is written twice: a readable `.log` file (INFO and above) and a `.json
 ### misc.py — Small Helpers
 - `normalize_url_markdown(url)`: Remove markdown escape chars from URLs
 - `text_dedent(str)`: `textwrap.dedent().strip()`
-- `encode_image(path)` / `encode_image_buffer(bytes)`: Base64 encoding
-- `extract_doc_description(docstring)`: Extract description portion of a docstring

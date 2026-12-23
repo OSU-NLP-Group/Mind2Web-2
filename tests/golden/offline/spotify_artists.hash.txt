@@ -3,7 +3,7 @@ root [parallel] 0 failed
   artist_0 [sequential] 0 failed
     artist_0_criteria [parallel] 0 failed
       artist_0_spotify_url_exists [parallel, critical] 1 passed
-      artist_0_spotify_url_valid [parallel, critical] 1 passed
+      artist_0_spotify_url_valid [parallel, critical] 0 failed
       artist_0_listeners_range [parallel, critical] 0 failed
       artist_0_listeners_accuracy [parallel, critical] 1 passed
     artist_0_playlist [parallel] 0 skipped
@@ -14,7 +14,7 @@ root [parallel] 0 failed
   artist_1 [sequential] 0 failed
     artist_1_criteria [parallel] 0 failed
       artist_1_spotify_url_exists [parallel, critical] 1 passed
-      artist_1_spotify_url_valid [parallel, critical] 1 passed
+      artist_1_spotify_url_valid [parallel, critical] 0 failed
       artist_1_listeners_range [parallel, critical] 0 failed
       artist_1_listeners_accuracy [parallel, critical] 1 passed
     artist_1_playlist [parallel] 0 skipped

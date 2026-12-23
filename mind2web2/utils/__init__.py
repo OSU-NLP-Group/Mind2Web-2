@@ -1,29 +1,7 @@
+"""Utilities: the page cache, page capture, logging, URLs, and loading of eval scripts."""
 from .cache_filesys import CacheFileSys
-from .logging_setup import create_logger, cleanup_logger
-from .page_info_retrieval import BatchBrowserManager, Capture
 from .load_eval_script import load_eval_script
-from .misc import (
-    normalize_url_markdown,
-    text_dedent,
-    strip_extension,
-    encode_image,
-    encode_image_buffer,
-    extract_doc_description,
-    extract_doc_description_from_frame,
-)
+from .logging_setup import cleanup_logger, create_logger
+from .page_info_retrieval import BatchBrowserManager, Capture
 
-__all__ = [
-    "CacheFileSys",
-    "create_logger",
-    "cleanup_logger", 
-    "BatchBrowserManager",
-    "Capture",
-    "load_eval_script",
-    "normalize_url_markdown",
-    "text_dedent",
-    "strip_extension",
-    "encode_image",
-    "encode_image_buffer",
-    "extract_doc_description",
-    "extract_doc_description_from_frame",
-]
+__all__ = ["BatchBrowserManager", "CacheFileSys", "Capture", "cleanup_logger", "create_logger", "load_eval_script"]

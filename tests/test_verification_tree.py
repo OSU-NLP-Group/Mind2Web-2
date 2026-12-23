@@ -69,6 +69,14 @@ def test_compute_score_without_mutation_matches_mutating_result():
     assert pure_tree.score == 0.0
 
 
+def test_reading_a_score_early_does_not_change_the_final_one():
+    first, second = leaf("s1", 0.0), leaf("s2", 1.0)  # verified out of order: s1 has no outcome yet
+    root = parent("root", [first, second], strategy=AggregationStrategy.SEQUENTIAL)
+    assert root.aggregated_score == 0.0
+    first.score, first.status = 1.0, "passed"
+    assert root.aggregated_score == root.compute_score(mutate=True) == 1.0
+
+
 def test_parent_status_reflects_children():
     assert parent("p", [leaf("a", 1.0), leaf("b", 1.0)]).compute_score(mutate=True) == 1.0
     passed = parent("p", [leaf("a", 1.0)])

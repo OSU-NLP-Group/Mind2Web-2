@@ -42,10 +42,10 @@ EVAL_DATE_VARIABLE = "MIND2WEB2_EVAL_DATE"
 #: Version of the framework's scoring logic, recorded in every result as
 #: ``scoring_version``.  A result is reused only under the current version, so
 #: raise it in any change to the framework that can change scores without
-#: changing an eval script or an :class:`~mind2web2.eval_toolkit.EvaluatorConfig`
-#: default: the prompts and page handling in ``eval_toolkit``, PDF rendering,
-#: what a failed capture means to the judge, or how rubric scores aggregate.
-SCORING_VERSION = 3
+#: changing an eval script or an :class:`~mind2web2.config.EvaluatorConfig`
+#: default: the prompts in ``eval_toolkit``, how ``pages`` prepares a page for
+#: the judge, what a failed capture means to it, or how rubric scores aggregate.
+SCORING_VERSION = 4
 
 
 def eval_date() -> Optional[str]:

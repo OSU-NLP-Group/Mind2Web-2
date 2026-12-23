@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from mind2web2 import Evaluator, cli, eval_runner, eval_toolkit
+from mind2web2 import Evaluator, cli, eval_runner, pages
 from mind2web2.cli import evaluate as evaluate_command
 from mind2web2.eval_runner import ScriptsNotFound, resolve_scripts_dir
-from mind2web2.eval_toolkit import shared_browser
-from mind2web2.llm_client import DEFAULT_JUDGE_MODEL, JudgeConfig, JudgeError
+from mind2web2.llm_client import DEFAULT_JUDGE_MODEL, JudgeConfig, JudgeError, JudgeUsage
+from mind2web2.pages import shared_browser
 
 from offline_eval import FakeLLMClient, SyntheticCache
 
@@ -88,28 +88,28 @@ def test_evaluators_in_a_shared_browser_block_use_it_and_leave_it_running():
     async def create_and_close():
         evaluator = new_evaluator()
         await evaluator.close()
-        return evaluator.extractor.browser_manager, evaluator.verifier.browser_manager
+        return evaluator.extractor.pages.browser, evaluator.verifier.pages.browser
 
     async def main():
         with shared_browser(browser):
             return await asyncio.gather(asyncio.create_task(create_and_close()), create_and_close())
 
-    assert all(manager is browser for pair in asyncio.run(main()) for manager in pair)
+    assert all(used is browser for pair in asyncio.run(main()) for used in pair)
     assert browser.stopped == 0
 
 
 def test_an_evaluator_outside_the_block_creates_and_stops_its_own_browser(monkeypatch):
-    monkeypatch.setattr(eval_toolkit, "_new_browser", RecordingBrowser)
+    monkeypatch.setattr(pages, "_new_browser", RecordingBrowser)
     evaluator = new_evaluator()
     asyncio.run(evaluator.close())
-    own = evaluator.extractor.browser_manager
-    assert isinstance(own, RecordingBrowser) and evaluator.verifier.browser_manager is own
+    own = evaluator.extractor.pages.browser
+    assert isinstance(own, RecordingBrowser) and evaluator.verifier.pages is evaluator.extractor.pages
     assert own.stopped == 1
 
     given = RecordingBrowser()
     evaluator = new_evaluator(browser_manager=given)
     asyncio.run(evaluator.close())
-    assert evaluator.extractor.browser_manager is given and given.stopped == 0
+    assert evaluator.extractor.pages.browser is given and given.stopped == 0
 
 
 # ------------------------------------------------------------------ the evaluate command
@@ -131,15 +131,21 @@ async def evaluate_answer(client, answer, agent_name, answer_name, cache, semaph
 
 
 class FakeJudge(FakeLLMClient):
-    """Stands in for ``LLMClient``: records its constructor arguments and accepts every claim."""
+    """Stands in for ``LLMClient``: records its judge and options, and accepts every claim."""
 
     instances: list["FakeJudge"] = []
 
-    def __init__(self, **kwargs):
+    def __init__(self, provider, judge, **options):
         super().__init__("all_true")
-        self.kwargs = kwargs
-        self.judge = kwargs["judge"]
+        self.judge = judge
+        self.options = options
+        self.usage = JudgeUsage()
         FakeJudge.instances.append(self)
+
+    async def async_response(self, count_token: bool = False, **kwargs):
+        answer, tokens = await super().async_response(count_token=True, **kwargs)
+        self.usage.record({"input_tokens": 100_000, "cached_input_tokens": 90_000})
+        return (answer, tokens) if count_token else answer
 
 
 class BrokenJudge(FakeJudge):
@@ -158,7 +164,7 @@ def run_evaluate(tmp_path, monkeypatch):
     def no_own_browser():
         raise AssertionError("evaluators must use the shared browser")
 
-    monkeypatch.setattr(eval_toolkit, "_new_browser", no_own_browser)
+    monkeypatch.setattr(pages, "_new_browser", no_own_browser)
     for task_id in ("t1", "t2"):
         (tmp_path / "scripts" / "2025_10_23" / f"{task_id}.py").parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / "scripts" / "2025_10_23" / f"{task_id}.py").write_text(TOY_SCRIPT)
@@ -177,11 +183,13 @@ def run_evaluate(tmp_path, monkeypatch):
 
 def test_evaluate_scores_every_answer_and_saves_the_metrics(tmp_path, run_evaluate, capsys):
     judge_x = ("--judge-model", "judge-x", "--judge-reasoning-effort", "low")
-    assert run_evaluate(*judge_x, "--max-pages", "2") == 0
+    assert run_evaluate(*judge_x, "--max-pages", "2", "--max-llm-requests", "7") == 0
     out = capsys.readouterr().out
     assert "(judge: judge-x, reasoning_effort: low, temperature: not sent)" in out
     assert "t1: 2/2 answers scored, mean score 1.000" in out and "t2: 2/2 answers scored" in out
-    assert FakeJudge.instances[-1].kwargs["judge"] == JudgeConfig(model="judge-x", reasoning_effort="low")
+    assert "Judge: 8 requests, 800,000 input tokens (90% read from the prompt cache)" in out and "$" not in out
+    assert FakeJudge.instances[-1].judge == JudgeConfig(model="judge-x", reasoning_effort="low")
+    assert FakeJudge.instances[-1].options == {"base_url": None, "max_concurrent_requests": 7}
     [browser] = [b for b in RecordingBrowser.instances if b.kwargs.get("max_concurrent_pages") == 2]
     assert browser.stopped == 1
 
@@ -192,10 +200,12 @@ def test_evaluate_scores_every_answer_and_saves_the_metrics(tmp_path, run_evalua
 
     assert run_evaluate(*judge_x) == 0  # the results scored these answers with this judge: reused
     assert FakeJudge.instances[-1].calls == 0
+    assert "Judge:" not in capsys.readouterr().out
 
     assert run_evaluate() == 0  # another judge: evaluated again, the earlier results kept aside
     assert FakeJudge.instances[-1].calls > 0
-    assert FakeJudge.instances[-1].kwargs["judge"].reasoning_effort == "max"
+    assert FakeJudge.instances[-1].judge == JudgeConfig()
+    assert "about $0." in capsys.readouterr().out
     results_dir = tmp_path / "results" / "agent" / "t1" / "answer_2" / "results"
     assert [json.loads(p.read_text())["judge"]["model"] for p in results_dir.glob("*.json")] == [DEFAULT_JUDGE_MODEL]
     assert [json.loads(p.read_text())["judge"]["model"]
@@ -258,8 +268,33 @@ def test_evaluate_exits_with_1_when_the_task_list_cannot_be_read(tmp_path, run_e
     assert "Cannot read the task list" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("option", ["--max-tasks", "--max-answers", "--max-pages", "--max-llm-requests",
-                                    "--num-runs"])
+def test_answers_of_all_tasks_share_one_limit_and_start_in_the_order_of_the_tasks(tmp_path, run_evaluate,
+                                                                                   monkeypatch):
+    running, most, started = 0, 0, []
+
+    class SlowJudge(FakeJudge):
+        async def async_response(self, count_token: bool = False, **kwargs):
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            await asyncio.sleep(0.01)
+            running -= 1
+            return await super().async_response(count_token, **kwargs)
+
+    evaluate_one_answer = eval_runner._eval_one_answer
+
+    async def recording(eval_fn, client, task_id, agent_name, answer_path, *args):
+        started.append(f"{task_id}/{answer_path.name}")
+        return await evaluate_one_answer(eval_fn, client, task_id, agent_name, answer_path, *args)
+
+    monkeypatch.setattr(evaluate_command, "LLMClient", SlowJudge)
+    monkeypatch.setattr(eval_runner, "_eval_one_answer", recording)
+    assert run_evaluate("--max-answers", "3") == 0
+    assert started == ["t1/answer_1.md", "t1/answer_2.md", "t2/answer_1.md", "t2/answer_2.md"]
+    assert most == 3 * 2  # three answers at once, each with one claim and two votes
+
+
+@pytest.mark.parametrize("option", ["--max-answers", "--max-pages", "--max-llm-requests", "--num-runs"])
 def test_evaluate_counts_must_be_at_least_1(option, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.build_parser().parse_args(["evaluate", "agent", option, "0"])
