@@ -96,7 +96,7 @@ uv run mind2web2 metrics example --task-list <split.csv> --num-runs 3
 - **patchright**: Stealth browser automation for webpage capture (undetected Playwright fork)
 - **openai**: LLM API calls (OpenAI / Azure OpenAI)
 - **pydantic**: Structured output parsing from LLM responses
-- **PyMuPDF (fitz)**: PDF parsing and rendering
+- **pypdfium2**: text and images of PDF pages
 - **html2text**: HTML to markdown conversion
 
 ## Notes for Developers

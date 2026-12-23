@@ -20,7 +20,7 @@
 - `_SCROLL_TO` and `_PAGE_HTML` are also in the Chrome extension (`cache_manager_web/extension/background.js`), and a test compares them.
 
 ### pdf.py — PDF Files
-`is_pdf(data)`, and `pdf_pages(data, width)`: the text of each page (up to 1000), with an image of it (up to 50). It is synchronous, so run it in a worker thread.
+`is_pdf(data)`, and `pdf_pages(data, width)`: the text of each page (up to 1000), with an image of it (up to 50). It is synchronous, so run it in a worker thread. PDFium must not run in two threads at once, so every call holds a lock.
 
 ### logging_setup.py — Log Files and Console Output
 Every log is written twice: a readable `.log` file (INFO and above) and a `.jsonl` file (DEBUG and above, one JSON object per record with every field passed in `extra`).
@@ -35,7 +35,5 @@ Every log is written twice: a readable `.log` file (INFO and above) and a `.json
 - `page_key(url)`: the identity of a page. Spellings that differ in the scheme, `www.`, percent-encoding, a trailing slash, tracking parameters, or the fragment have the same key; those that differ in the letter case of the path or query do not.
 - `regex_find_urls(text)`: the URLs in Markdown or plain text.
 
-### load_eval_script.py — Dynamic Script Loading
-`load_eval_script(path)`: Dynamically imports a Python file and returns its `evaluate_answer` coroutine.
-- Validates the function exists, is async, and has required parameters
-- Uses unique module names to avoid namespace collisions
+### load_eval_script.py — Loading Eval Scripts
+`load_eval_script(path)`: runs a Python file and returns its `evaluate_answer`, after checking that it is an `async def` with the parameters that `eval_runner` passes.
