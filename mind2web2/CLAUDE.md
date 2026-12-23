@@ -33,8 +33,8 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 
 ### crawl.py — Capturing Pages
 - `cited_pages()`: the pages that a task's answers cite, each with the spellings of its URL, the best one first
-- `capture_page()`: downloads a PDF or captures the page in the browser, trying one spelling after another, and stores the page or the reason of the failure. Live captures during an evaluation use it too
-- `cache_answers()`: captures the cited and the pending pages of many tasks through one browser, and tries failures that were no refusals once more at the end; returns a `TaskCrawl` per task
+- `capture_page()`: captures a page in the browser, trying one spelling after another, and stores it (text and screenshot, or the PDF) or the reason of the failure. Live captures during an evaluation use it too
+- `cache_answers()`: captures the cited and the pending pages of many tasks through one browser, and tries what failed once more at the end; returns a `TaskCrawl` per task
 
 ### submission.py, results.py, metrics.py, report.py — Submissions, Results, Metrics, Report
 - `submission.py`: the answers layout (`<agent>/<task_id>/answer_<k>.md` with k = 1, 2, 3, ..., optional `answer_<k>.meta.json`), task lists (CSV with a `task_id` column, text file, or eval-script directory), and `validate_submission()`

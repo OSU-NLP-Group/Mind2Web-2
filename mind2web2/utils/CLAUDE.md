@@ -12,11 +12,15 @@
 - A cache written in the earlier format (`index.json` with a content type per URL) is read as it is, and converted by the first change.
 
 ### page_info_retrieval.py — Browser Capture
-**`BatchBrowserManager`**: one shared Chromium browser (patchright) for concurrent captures.
-- `capture(url, logger)` → `Capture`: `screenshot_b64` (PNG), `text` (the HTML converted to Markdown with `html2text`), and `final_url` (the URL of the page captured, after redirects) on success; otherwise `error`, with `blocked=True` when the site refused the browser.
-- At most `max_concurrent_pages` captures run at once. Each attempt gets a fresh browser context and `page_timeout` seconds (default 90), counted from when it gets a slot. Exceptions and timeouts are retried up to `max_retries` attempts in total; a disconnected browser is restarted, and the first attempt of a capture during which the browser disconnected does not count (another page may have crashed it). The context is closed outside the page timeout, so a finished capture is never lost to a slow close.
-- Reported as failures without retrying: pages that did not load (DNS or connection errors, a download instead of a page, no response within `navigation_timeout`), refusals (`detect_block`), and HTTP 429 and 5xx error pages. Both apply only to pages with less than 3000 characters of text (`SHORT_PAGE_CHARS`): such a page is a refusal if its status is 401/403/407/999 or it reads like a bot check or access-denied notice, and an error page if its status is 429 or 5xx. A rate limit (429) is therefore an ordinary failure, which the crawler retries at the end of its run, not a refusal. A longer page is captured whatever its status, since some sites send real content with such statuses. A page still loading after `navigation_timeout` is captured as far as it loaded; pages with other statuses, such as 404, are captured as they render.
-- Waits up to 15 s for a JavaScript bot check ("Just a moment...") to pass by itself, scrolls to trigger lazy loading, and captures through CDP (a screenshot of the whole page, and `outerHTML`).
+**`BatchBrowserManager`**: one Chromium browser (patchright) for concurrent captures. Its docstring says which failures are retried.
+- `capture(url, logger)` → `Capture`: `pdf`, if the URL serves one, or else `text` (Markdown) and `screenshot` (PNG images of its parts, from top to bottom), and `final_url`, the URL after redirects. After a failure `error` says why, and `blocked` is true if the site refused the browser (`detect_block`).
+- The browser is the full Chromium with its own user agent, also without a window. Do not make it claim to be another one: sites compare what a browser says with how it behaves, and refuse those that do not match.
+- `_Document` pauses each document that the page receives, to read its status and to take PDFs. So each URL is requested once, and a PDF is found however it is served.
+- What waits or scrolls is a loop in Python: timers do not run in a page that may not run scripts.
+- `_SCROLL_TO` and `_PAGE_HTML` are also in the Chrome extension (`cache_manager_web/extension/background.js`), and a test compares them.
+
+### pdf.py — PDF Files
+`is_pdf(data)`, and `pdf_pages(data, width)`: the text of each page (up to 1000), with an image of it (up to 50). It is synchronous, so run it in a worker thread.
 
 ### logging_setup.py — Log Files and Console Output
 Every log is written twice: a readable `.log` file (INFO and above) and a `.jsonl` file (DEBUG and above, one JSON object per record with every field passed in `extra`).

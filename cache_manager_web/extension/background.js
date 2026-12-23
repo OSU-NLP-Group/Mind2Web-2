@@ -12,11 +12,46 @@
 
 importScripts('settings.js');  // getBackend(), isCacheManagerUrl()
 
-// The crawler's capture steps, repeated by captureFullPage (sizes in CSS pixels)
-const CRAWLER_WINDOW = { width: 1100, height: 750 };  // the middle of the crawler's 1050-1150 by 700-800
-const MAX_VIEWPORT_HEIGHT = 6000;  // limits the viewport, not the screenshot
-const SCROLL_PAUSE_MS = 550;  // the crawler waits 0.3-0.8 s after each End and Home key press
-const SETTLE_AFTER_RESIZE_MS = 750;  // the crawler waits 0.5-1 s after resizing the viewport
+// How the crawler captures a page (mind2web2/utils/page_info_retrieval.py), which captureFullPage does too.
+// Sizes are in CSS pixels.
+const CRAWLER_WINDOW = { width: 1100, height: 750 };
+const MAX_HEIGHT = 16000;  // of a page, from its top, that its screenshot shows
+const PIECE_HEIGHT = 8000;  // a screenshot is taken in pieces, since Chrome does not draw a much taller one right
+const SCROLL_PAUSE_MS = 100;  // at each position when scrolling through the page
+const SETTLE_MS = 500;  // after that
+// The next two functions run in the page; a test checks that they are the crawler's.
+// Scrolls to a position, and returns the height in view, the height there is to scroll through, and the height of a
+// window that shows all of it: a page that scrolls inside one of its elements, as web apps do, needs a taller window.
+const SCROLL_TO = (top) => {
+    const page = document.scrollingElement || document.documentElement;
+    let scrolling = page;
+    if (page.scrollHeight <= innerHeight) {
+        for (const element of document.querySelectorAll('*')) {
+            if (element.clientWidth > innerWidth / 2 && element.clientHeight > innerHeight / 2
+                && element.scrollHeight - element.clientHeight > scrolling.scrollHeight - scrolling.clientHeight
+                && /auto|scroll/.test(getComputedStyle(element).overflowY)) scrolling = element;
+        }
+    }
+    scrolling.scrollTo({top, behavior: 'instant'});
+    const total = scrolling.scrollHeight;
+    if (scrolling === page) return {inView: innerHeight, total, window: innerHeight};
+    return {inView: scrolling.clientHeight, total, window: innerHeight + total - scrolling.clientHeight};
+};
+// The page's HTML, including the shadow roots of its elements, which outerHTML leaves out
+const PAGE_HTML = () => {
+    const shadowRoots = [];
+    const collect = (root) => {
+        for (const element of root.querySelectorAll('*')) {
+            if (element.shadowRoot) {
+                shadowRoots.push(element.shadowRoot);
+                collect(element.shadowRoot);
+            }
+        }
+    };
+    collect(document);
+    return document.documentElement.getHTML({shadowRoots});
+};
+
 const COMMAND_TIMEOUT_MS = 10000;  // for a DevTools command or a script run in the page
 const SCREENSHOT_TIMEOUT_MS = 30000;  // for Page.captureScreenshot, which is slow on long pages
 
@@ -225,8 +260,8 @@ async function capturePage(tab, opts = {}) {
         let captured = await captureFullPage(tab.id);
         const visiblePartOnly = !captured;
         if (visiblePartOnly) {
-            await scrollAsTheCrawler(tab.id);
-            captured = { html: await readPage(tab.id), screenshot: await captureVisiblePart(tab.id) };
+            await scrollThrough(tab.id);
+            captured = { html: await readPage(tab.id), screenshot: [await captureVisiblePart(tab.id)] };
             if (batchMode) batchLog('Full-page screenshot unavailable; captured the visible part only', 'warn');
         }
 
@@ -241,7 +276,7 @@ async function capturePage(tab, opts = {}) {
                 task_id,
                 url,
                 html: captured.html,
-                screenshot_base64: captured.screenshot,
+                screenshot: captured.screenshot,
                 ...(visiblePartOnly ? { visible_part_only: true } : {}),
                 ...(actual_url ? { actual_url } : {}),
                 ...(opts.batch ? { batch: true } : {}),
@@ -330,26 +365,19 @@ function sameSite(tabUrl, targetUrl) {
 }
 
 /**
- * The HTML of the page in a tab and a screenshot of the whole page, as base64 PNG, taken as the crawler takes them.
+ * The HTML of the page in a tab, and a screenshot of the page as base64 PNG images from top to bottom.
  *
- * Through the DevTools protocol, the page is laid out in a viewport of the
- * crawler's window size (CRAWLER_WINDOW) at a device scale factor of 1, as in
- * the crawler, and scrolled as the crawler scrolls (see scrollAsTheCrawler).  The viewport is then resized to the page's
- * content height, at most MAX_VIEWPORT_HEIGHT, and after
- * SETTLE_AFTER_RESIZE_MS the HTML is read (see readPage), the tab
- * is brought to the front, since Chrome may not render a background tab, and
- * the page is captured with
- * captureBeyondViewport, which covers the whole page, including any part
- * below that viewport.  The DevTools commands are Page and Emulation commands
- * only, and scrolling and reading the page run as content scripts, so the
- * Runtime domain, which some bot checks detect, is never enabled.  Chrome
- * shows a "started debugging this browser" bar while the debugger is
- * attached, and the tab gets its own viewport back afterwards.
+ * Both are taken as the crawler takes them: through the DevTools protocol, the
+ * page gets a viewport of the crawler's window size, and a screenshot that
+ * reaches beyond it.  The tab is brought to the front, since Chrome may not
+ * render a background tab.  Scripts run in the page as content scripts, so the
+ * Runtime domain, which some bot checks detect, is never enabled.  Chrome shows
+ * a "started debugging this browser" bar while the debugger is attached, and
+ * the tab gets its own viewport back afterwards.
  *
  * Returns {html, screenshot}, or null when the debugger cannot attach (for
  * example under a policy that blocks it), when a command fails (for example
- * after Cancel on that bar), or when a command or content script does not
- * finish within its timeout.
+ * after Cancel on that bar), or when a command or script does not finish in time.
  */
 async function captureFullPage(tabId) {
     const target = { tabId };
@@ -368,15 +396,22 @@ async function captureFullPage(tabId) {
     });
     try {
         await setViewport(CRAWLER_WINDOW.height);
-        await scrollAsTheCrawler(tabId);
-        const metrics = await send('Page.getLayoutMetrics');
-        await setViewport(Math.round(Math.min(metrics.cssContentSize.height, MAX_VIEWPORT_HEIGHT)));
-        await sleep(SETTLE_AFTER_RESIZE_MS);
+        const windowHeight = await scrollThrough(tabId);
+        if (windowHeight > CRAWLER_WINDOW.height) await setViewport(Math.min(windowHeight, MAX_HEIGHT));
+        await sleep(SETTLE_MS);
         const html = await readPage(tabId);
         await send('Page.bringToFront').catch(() => {});  // best effort: the screenshot decides success
-        const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true },
-                                SCREENSHOT_TIMEOUT_MS);
-        return { html, screenshot: shot.data };
+        const content = (await send('Page.getLayoutMetrics')).cssContentSize;
+        const height = Math.max(1, Math.min(Math.floor(content.height), MAX_HEIGHT));
+        const screenshot = [];
+        for (let top = 0; top < height; top += PIECE_HEIGHT) {
+            const clip = { x: 0, y: top, width: CRAWLER_WINDOW.width, height: Math.min(PIECE_HEIGHT, height - top), scale: 1 };
+            const piece = await send('Page.captureScreenshot', {
+                format: 'png', optimizeForSpeed: true, captureBeyondViewport: true, clip,
+            }, SCREENSHOT_TIMEOUT_MS);
+            screenshot.push(piece.data);
+        }
+        return { html, screenshot };
     } catch (e) {
         console.warn('Full-page screenshot failed:', e);
         return null;
@@ -387,23 +422,22 @@ async function captureFullPage(tabId) {
 }
 
 /**
- * Scroll the page in a tab to the end three times and back to the top, pausing
- * SCROLL_PAUSE_MS after each, as the crawler does with the End and Home keys
- * so that content loaded on scrolling is loaded.
+ * Scroll through the page in a tab and back to its top, so that what it loads when it comes into view is loaded.
+ * Returns the height of a window that shows all of the page.
  */
-async function scrollAsTheCrawler(tabId) {
-    for (const toEnd of [true, true, true, false]) {
-        await runInPage(tabId, (end) => {
-            const root = document.scrollingElement || document.documentElement;
-            window.scrollTo(0, end ? root.scrollHeight : 0);
-        }, [toEnd]);
+async function scrollThrough(tabId) {
+    let position = { inView: 0, total: 1 };
+    for (let top = 0; top < Math.min(position.total, MAX_HEIGHT); top += position.inView) {
+        position = await runInPage(tabId, SCROLL_TO, [top]);
         await sleep(SCROLL_PAUSE_MS);
     }
+    await runInPage(tabId, SCROLL_TO, [0]);
+    return position.window;
 }
 
-/** The outerHTML of the document in a tab, which the backend converts to the text it stores. */
+/** The HTML of the page in a tab, which the backend converts to the text it stores. */
 async function readPage(tabId) {
-    return (await runInPage(tabId, () => document.documentElement.outerHTML)) || '';
+    return (await runInPage(tabId, PAGE_HTML)) || '';
 }
 
 /**

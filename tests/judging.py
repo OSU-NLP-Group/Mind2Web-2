@@ -5,6 +5,7 @@ import asyncio
 import io
 import logging
 
+import pymupdf
 from PIL import Image
 
 from mind2web2.config import EvaluatorConfig
@@ -49,6 +50,14 @@ def png(width: int = 40, height: int = 30, color=(220, 0, 0)) -> bytes:
     buffer = io.BytesIO()
     Image.new("RGB", (width, height), color).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def pdf_bytes(*pages: str, size: tuple[int, int] = (600, 800)) -> bytes:
+    """A PDF with the given text on each of its pages."""
+    with pymupdf.open() as doc:
+        for text in pages:
+            doc.new_page(width=size[0], height=size[1]).insert_text((72, 72), text)
+        return doc.tobytes()
 
 
 def page_cache(directory, *urls: str, text: str = "Page text", screenshot: bytes | None = None) -> CacheFileSys:

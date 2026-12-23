@@ -1,4 +1,8 @@
+import asyncio
 from pathlib import Path
+
+import pytest
+from patchright.async_api import async_playwright
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -26,6 +30,17 @@ def pytest_addoption(parser):
         "--script-timeout", type=float, default=60.0,
         help="Seconds before a script run is killed and reported as hanging (default: 60).",
     )
+
+
+@pytest.fixture(scope="session")
+def chromium() -> None:
+    """Skips the tests that need patchright's Chromium when it is not installed."""
+    async def executable() -> Path:
+        async with async_playwright() as playwright:
+            return Path(playwright.chromium.executable_path)
+
+    if not asyncio.run(executable()).exists():
+        pytest.skip("Chromium is not installed: patchright install --no-shell chromium")
 
 
 def pytest_generate_tests(metafunc):

@@ -1,7 +1,6 @@
 """CacheFileSys: what a lookup finds, what a change writes and deletes, and writers that share a task."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
@@ -130,15 +129,22 @@ def test_an_entrys_version_tells_captures_apart(tmp_path):
     assert len({first.version, *(entry.version for entry in others)}) == 6
 
 
-@pytest.mark.parametrize("encode", [lambda data: data, lambda data: base64.b64encode(data).decode(),
-                                    lambda data: "data:image/png;base64," + base64.b64encode(data).decode()])
-def test_a_screenshot_is_stored_as_a_jpeg_with_transparency_on_white(tmp_path, encode):
-    buffer = io.BytesIO()
-    Image.new("RGBA", (4, 3), (0, 0, 0, 0)).save(buffer, format="PNG")
+def test_the_parts_of_a_screenshot_are_stored_as_one_jpeg_with_transparency_on_white(tmp_path):
+    transparent = io.BytesIO()
+    Image.new("RGBA", (40, 30), (0, 0, 0, 0)).save(transparent, format="PNG")
     cache = CacheFileSys(tmp_path)
-    page = cache.put_web(PAGE, "text", encode(buffer.getvalue()))
+    page = cache.put_web(PAGE, "text", transparent.getvalue(), png(40, 20, color=(0, 0, 255)))
     with Image.open(io.BytesIO(cache.screenshot(page))) as image:
-        assert (image.format, image.size, image.getpixel((0, 0))) == ("JPEG", (4, 3), (255, 255, 255))
+        assert (image.format, image.size) == ("JPEG", (40, 50))
+        assert image.getpixel((20, 10)) == (255, 255, 255) and image.getpixel((20, 45))[2] > 200
+
+
+def test_a_page_is_not_stored_without_a_readable_screenshot(tmp_path):
+    cache = CacheFileSys(tmp_path)
+    for screenshot in ([b"not an image"], []):
+        with pytest.raises(ValueError):
+            cache.put_web(PAGE, "text", *screenshot)
+    assert cache.entries() == []
 
 
 # ------------------------------------------------------------------ the index file

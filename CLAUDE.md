@@ -24,9 +24,9 @@ mind2web2/                   # Core Python package
 ├── metrics.py               # Leaderboard metrics (Partial Completion, Success Rate, Pass@k, Time, Answer Length)
 ├── report.py                # HTML report of an agent's results, with the evidence of each check
 ├── cli/                     # The `mind2web2` command (validate, cache, evaluate, metrics, report)
-├── api_tools/               # External API integrations (arXiv, Google Maps, PDF)
+├── api_tools/               # External API integrations (arXiv, Google Maps)
 ├── llm_client/              # The judge's client: model, prices, retries, prompt caching
-└── utils/                   # Shared utilities (caching, logging, browser, URLs)
+└── utils/                   # Shared utilities (caching, logging, browser, PDFs, URLs)
 
 answers/                     # Agent answer files (markdown), organized by agent/task
 eval_scripts/dev_set/        # Eval scripts of the public dev set (all scripts: Hugging Face dataset)
@@ -75,7 +75,7 @@ return evaluator.get_summary()
 
 ```bash
 uv sync                         # Install dependencies
-patchright install               # Install browsers
+patchright install --no-shell chromium   # The browser that captures webpages
 export OPENAI_API_KEY="..."     # Required for evaluation
 ```
 

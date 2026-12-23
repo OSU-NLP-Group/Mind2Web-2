@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import logging
 import re
 import tempfile
 from pathlib import Path
-from typing import Annotated, Optional, Tuple
+from typing import Annotated, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
@@ -22,6 +21,7 @@ from pydantic import BaseModel
 from mind2web2.submission import list_answer_files
 from mind2web2.utils.cache_filesys import CacheFileSys, Entry
 from mind2web2.utils.page_info_retrieval import BatchBrowserManager, html_to_markdown
+from mind2web2.utils.pdf import is_pdf
 from mind2web2.utils.url_tools import web_url
 
 from .session import FIXED, FLAGGED, OK, RECAPTURED, SETTLED, Folder, Session
@@ -249,7 +249,7 @@ class TargetRequest(BaseModel):
 class CaptureRequest(BaseModel):
     task_id: str
     url: str
-    screenshot_base64: str
+    screenshot: List[str]  # base64 images of the page from top to bottom
     html: str  # converted to text as the crawler converts it
     actual_url: Optional[str] = None  # where the tab ended after redirects
     visible_part_only: bool = False  # a screenshot of the whole page could not be taken
@@ -282,14 +282,14 @@ async def capture(request: CaptureRequest, session: CurrentSession):
     ``warning`` that says why.
     """
     cache, entry = _entry(session, request.task_id, request.url)
-    try:
-        screenshot = base64.b64decode(request.screenshot_base64, validate=True)
-    except binascii.Error as exc:
-        raise HTTPException(400, f"The screenshot is not valid base64: {exc}") from exc
     text = await asyncio.to_thread(html_to_markdown, request.html)
     if request.batch:
         _expect(session, request.task_id, entry.url)
-    entry = await asyncio.to_thread(cache.put_web, entry.url, text, screenshot, request.actual_url)
+    try:
+        screenshot = [base64.b64decode(part, validate=True) for part in request.screenshot]
+        entry = await asyncio.to_thread(cache.put_web, entry.url, text, *screenshot, final_url=request.actual_url)
+    except ValueError as exc:
+        raise HTTPException(422, f"The screenshot cannot be read: {exc}") from exc
     warnings = []
     if request.visible_part_only:
         warnings.append("the screenshot shows only the visible part of the page, since one of the whole page failed; "
@@ -306,7 +306,7 @@ async def upload_pdf(task_id: str, url: str, session: CurrentSession, file: Uplo
     """Store a PDF for a page, uploaded by a person or by the extension."""
     cache, entry = _entry(session, task_id, url)
     data = await file.read()
-    if b"%PDF-" not in data[:1024]:
+    if not is_pdf(data):
         raise HTTPException(422, "Not a PDF")
     if batch:
         _expect(session, task_id, entry.url)
@@ -321,11 +321,11 @@ async def upload_mhtml(task_id: str, url: str, session: CurrentSession, file: Up
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "page.mhtml"
         path.write_bytes(await file.read())
-        async with BatchBrowserManager(headless=True, max_retries=1) as browser:
+        async with BatchBrowserManager(max_retries=1) as browser:
             page = await browser.capture(path.as_uri(), logger)
     if not page.ok or not page.text.strip():
         raise HTTPException(422, f"The file shows no page to store ({page.error or 'it has no text'})")
-    entry = await asyncio.to_thread(cache.put_web, entry.url, page.text, page.screenshot_b64)
+    entry = await asyncio.to_thread(cache.put_web, entry.url, page.text, *page.screenshot)
     return _captured(session, cache, task_id, entry, FIXED)
 
 

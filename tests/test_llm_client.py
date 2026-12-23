@@ -6,10 +6,9 @@ no request leaves the process.
 from __future__ import annotations
 
 import asyncio
-import importlib
-import importlib.util
 from types import SimpleNamespace
 
+import httpx2  # the OpenAI SDK's HTTP library
 import openai
 import pytest
 from pydantic import BaseModel
@@ -19,9 +18,7 @@ from mind2web2.llm_client import (
 )
 from mind2web2.llm_client.prompt_cache import end_of_prefix
 
-# openai>=3 builds on httpx2; earlier releases on httpx.
-hx = importlib.import_module("httpx2" if importlib.util.find_spec("httpx2") else "httpx")
-REQUEST = hx.Request("POST", "https://api.openai.com/v1/chat/completions")
+REQUEST = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
 
 
 class Verdict(BaseModel):
@@ -30,7 +27,7 @@ class Verdict(BaseModel):
 
 
 def status_error(cls, status: int, headers: dict | None = None, code: str | None = None, message: str | None = None):
-    response = hx.Response(status, request=REQUEST, headers=headers or {})
+    response = httpx2.Response(status, request=REQUEST, headers=headers or {})
     return cls(message or f"HTTP {status}", response=response, body={"code": code} if code else None)
 
 

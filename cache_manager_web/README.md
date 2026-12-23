@@ -71,5 +71,5 @@ The next `mind2web2 cache` captures the pages you reset or added, too.
 
 ## Notes
 
-- The extension captures a page as the crawler does: 1,100 pixels wide, scrolled to its end and back, with a screenshot of the whole page. For that it attaches Chrome's debugger to the tab, and Chrome shows a bar that says so. If that fails, for example because you clicked **Cancel** on the bar, only the visible part is stored, and the page stays red.
+- The extension captures a page as the crawler does: 1,100 pixels wide, scrolled to its end and back, with a screenshot of the whole page (its first 16,000 pixels, if it is longer). For that it attaches Chrome's debugger to the tab, and Chrome shows a bar that says so. If that fails, for example because you clicked **Cancel** on the bar, only the visible part is stored, and the page stays red.
 - The server has no password. It answers only this machine, and it refuses requests from other web pages. `--host 0.0.0.0` lets anyone who can reach this machine read and change the cache, so use it only in a network you trust.

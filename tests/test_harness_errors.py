@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from mind2web2 import crawl, pages, results
+from mind2web2 import pages, results
 from mind2web2.llm_client import JudgeUsage
 from mind2web2.pages import HarnessError, browser_for_run, shared_browser
 from mind2web2.utils.cache_filesys import CacheFileSys
@@ -57,16 +57,11 @@ class UnlaunchableBrowser:
         self.stopped = True
 
 
-async def _not_a_pdf(url):
-    return False
-
-
 @pytest.fixture
 def unlaunchable_browser(monkeypatch):
     """Every browser created is an :class:`UnlaunchableBrowser`."""
     UnlaunchableBrowser.instances.clear()
     monkeypatch.setattr(pages, "BatchBrowserManager", UnlaunchableBrowser)
-    monkeypatch.setattr(crawl, "is_pdf", _not_a_pdf)
 
 
 def test_a_browser_that_cannot_be_launched_leaves_the_answer_unscored(tmp_path, monkeypatch, unlaunchable_browser):
