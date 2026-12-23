@@ -1,14 +1,12 @@
-# Mind2Web-2: Evaluation Framework for Agentic Search
+# Mind2Web 2
 
-## Project Overview
+A benchmark for agentic search systems. An agent answers a task in Markdown and cites its sources. A judge agent, written for this task, scores the answer with a rubric tree and checks its claims against the cited webpages (**Agent-as-a-Judge**).
 
-Mind2Web-2 is a benchmark and evaluation toolkit for agentic search systems (e.g., OpenAI Deep Research). It evaluates how well AI agents can autonomously browse the web, gather information, and synthesize long-form answers with proper source attribution.
+Paper: "Mind2Web 2: Evaluating Agentic Search with Agent-as-a-Judge" (NeurIPS'25 D&B)
 
-The core innovation is **Agent-as-a-Judge**: task-specific LLM judge agents that use tree-structured rubrics to automatically assess answer correctness and source attribution.
+Read `README.md` for the steps of an evaluation, `docs/evaluation.md` for their rules and options, and `docs/development.md` for the tests.
 
-**Paper**: "Mind2Web 2: Evaluating Agentic Search with Agent-as-a-Judge" (NeurIPS'25 D&B)
-
-## Architecture Overview
+## Layout
 
 ```
 mind2web2/                   # Core Python package
@@ -16,93 +14,69 @@ mind2web2/                   # Core Python package
 ├── eval_toolkit.py          # Extractor & Verifier: the prompts, votes, and choice of sources
 ├── pages.py                 # The pages as the judge sees them (cache, live capture, text and image limits)
 ├── config.py                # EvaluatorConfig: settings that affect scores
-├── verification_tree.py     # VerificationNode tree with aggregation strategies
-├── eval_runner.py           # Async task/answer evaluation orchestrator, eval-script version resolution
-├── crawl.py                 # URL discovery in answers and page capture into the cache
-├── submission.py            # Answers layout, answer metadata, task lists, submission validation
-├── results.py               # Results layout and latest-result lookup
-├── metrics.py               # Leaderboard metrics (Partial Completion, Success Rate, Pass@k, Time, Answer Length)
-├── report.py                # HTML report of an agent's results, with the evidence of each check
-├── cli/                     # The `mind2web2` command (validate, cache, evaluate, metrics, report)
+├── verification_tree.py     # VerificationNode: the rubric tree, and how scores combine
+├── eval_runner.py           # Evaluates the answers to one task or several
+├── crawl.py                 # Finds the pages that answers cite, and captures them into the cache
+├── submission.py            # Layout of the answers, task lists, validation
+├── results.py               # Layout of the results
+├── metrics.py               # The metrics of the paper and the leaderboard
+├── report.py                # HTML report of an agent's results
 ├── harness.py               # HarnessError: failures of the environment, which leave an answer unscored
+├── cli/                     # The `mind2web2` command (validate, cache, evaluate, metrics, report)
 ├── api_tools/               # Services that eval scripts ask (Google Maps)
 ├── llm_client/              # The judge's client: model, prices, retries, prompt caching
-└── utils/                   # Shared utilities (caching, logging, browser, PDFs, URLs)
+└── utils/                   # The page cache, the browser, PDFs, URLs, logs
 
-answers/                     # Agent answer files (markdown), organized by agent/task
+cache_manager_web/           # Cache Manager: web page and Chrome extension for capturing pages by hand
 eval_scripts/dev_set/        # Eval scripts of the public dev set (all scripts: Hugging Face dataset)
-cache/                       # Cached webpage content (text + screenshots)
-eval_results/                # Evaluation output (JSON results + logs)
-cache_manager_web/           # Cache Manager: web UI and Chrome extension for reviewing and recapturing cached pages
-tests/                       # Test suite (`uv run pytest`); needs no API keys
+tests/                       # Test suite; needs no API key and no network access
+
+answers/                     # Agents' answers: <agent>/<task_id>/answer_<k>.md
+cache/                       # Captured webpages: <agent>/<task_id>/
+eval_results/                # Results, logs, metrics, and reports: <agent>/
 ```
 
-## Key Concepts
+## How an Answer Is Scored
 
-### Evaluation Pipeline
-1. **Agent produces answers** as markdown files with URL citations in `answers/<agent>/<task>/answer_*.md`
-2. **Webpages are cached** (text + screenshots, or PDFs) by `mind2web2 cache` (`mind2web2/crawl.py`) to ensure reproducibility. A page whose capture failed is recorded as failed, and evaluation treats it as unavailable. `mind2web2 cache --retry-failed` tries it again, and in the Cache Manager a person can capture it
-3. **Evaluation scripts** (one per task) define `async def evaluate_answer(...)` that builds a verification tree; `mind2web2 evaluate` runs them
-4. **The judge agent** extracts claims from answers, then verifies each claim against source URLs using LLM calls
-5. **Metrics** (`mind2web2 metrics`) aggregate the per-answer scores into the leaderboard metrics
+An eval script defines `async def evaluate_answer(...)`, which builds a rubric tree with the `Evaluator`:
 
-### Verification Tree
-- Tree-structured rubric where each node is a `VerificationNode`
-- Leaf nodes get binary pass/fail scores via LLM verification
-- Two aggregation strategies: `PARALLEL` (weighted average) and `SEQUENTIAL` (short-circuit on failure)
-- **Critical nodes**: if any critical child fails, the parent scores 0.0 (acts as a gate)
-
-### Evaluator API (used in eval scripts)
 ```python
 evaluator = Evaluator()
 root = evaluator.initialize(task_id=..., agent_name=..., answer_name=...)
 
-# Extract structured info from answer
+# Extract structured information from the answer
 info = await evaluator.extract(prompt, TemplateClass)
 
-# Verify claims (with optional URL sources)
+# Verify a claim, by itself or against webpages
 await evaluator.verify(claim="...", node=leaf_node, sources="https://...")
 
-# Get final result
 return evaluator.get_summary()
 ```
 
-### Concurrency Model
-- Async throughout (`asyncio`)
-- Three limits, each across the whole run: the answers evaluated at once (`evaluate_tasks`), the judge requests in flight (inside `LLMClient`), and the pages captured live at once (the `semaphore` given to eval scripts)
-- A run shares one browser for live captures: `mind2web2 evaluate` wraps the run in `pages.shared_browser()`, `eval_runner.evaluate_task()` and `evaluate_tasks()` share one through `pages.browser_for_run()` when none is shared, and evaluators created inside use that browser instead of starting their own
+- A leaf passes (1) or fails (0).
+- Any other node scores 0 if one of its **critical** children does not score 1, and otherwise the average of its other children.
+- The children of a `SEQUENTIAL` node build on each other: after the first that does not score 1, the rest count as 0. Those of a `PARALLEL` node are independent.
 
-## Environment Setup
-
-```bash
-uv sync                         # Install dependencies
-patchright install --no-shell chromium   # The browser that captures webpages
-export OPENAI_API_KEY="..."     # Required for evaluation
-```
-
-## Running Evaluation
+## Commands
 
 ```bash
-uv run mind2web2 validate example                  # check the answers layout
-uv run mind2web2 cache example                     # cache the cited pages (no API key needed)
-uv run mind2web2 evaluate example                  # the tasks with answers and dev-set scripts
-uv run mind2web2 evaluate example --task yu_lineage
-uv run mind2web2 metrics example --task-list <split.csv> --num-runs 3
+uv sync
+uv run patchright install --no-shell chromium
+uv run pytest -q
+
+uv run mind2web2 validate example
+uv run mind2web2 cache example                     # needs no API key
+uv run mind2web2 evaluate example                  # needs OPENAI_API_KEY
+uv run mind2web2 metrics example
+uv run mind2web2 report example
 ```
 
-`mind2web2 <command> --help` lists every option with its default.
+## Rules
 
-## Key Dependencies
-- **patchright**: Stealth browser automation for webpage capture (undetected Playwright fork)
-- **openai**: LLM API calls (OpenAI / Azure OpenAI)
-- **pydantic**: Structured output parsing from LLM responses
-- **pypdfium2**: text and images of PDF pages
-- **html2text**: HTML to markdown conversion
-
-## Notes for Developers
-
-- Eval scripts are per-task Python files released in the gated Hugging Face dataset (`evaluation_scripts/<YYYY_MM_DD>/`). This repo ships only the dev set (`eval_scripts/dev_set/`); never commit test-set scripts, task names, or their contents here. Changes to them go to the Hugging Face dataset as pull requests.
-- The judge is `gpt-6.1-terra` (`DEFAULT_JUDGE_MODEL` in `llm_client/judge.py`, or `mind2web2 evaluate --judge-model`); the paper used `o4-mini`, which OpenAI has shut down. Every request goes to the configured judge, and each result records the judge and its token usage.
-- What a run costs depends on the prompt cache, and so on the order of a prompt's parts. Read `mind2web2/llm_client/CLAUDE.md` before changing a prompt.
-- A URL is written in many ways, so pages are identified by `url_tools.page_key(url)`. Do not compare URLs as strings, or add another rule for when two are the same page.
-- Only the answer may lower a score. A judge outage (`JudgeError`), a failure of the environment (`HarnessError`), or an unexpected error leaves the answer unscored, to be evaluated again on the next run. Only `JudgeContentError`, which one request's content causes, fails the check that made the request.
+- **Test set**: this repository has only the dev set. Never commit eval scripts, names, or contents of test-set tasks. Changes to eval scripts go to the Hugging Face dataset as pull requests.
+- **Released eval scripts must keep working.** They import the package under the names, paths, and parameters of their release. `docs/development.md` tells how to check them all.
+- **Only the answer may lower a score.** An outage of the judge (`JudgeError`), a failure of the environment (`HarnessError`), or an unexpected error leaves the answer unscored, and the next run evaluates it. Only `JudgeContentError`, which one request's content causes, fails the check that made the request.
+- **Judge**: every request goes to the configured judge (`DEFAULT_JUDGE_MODEL` in `llm_client/judge.py`), whatever model an eval script names.
+- **Cost**: what a run costs depends on the prompt cache, and so on the order of a prompt's parts. Read `mind2web2/llm_client/CLAUDE.md` before you change a prompt.
+- **URLs**: one page's URL can be spelled in many ways, so pages are identified by `url_tools.page_key(url)`. Do not compare URLs as strings, or add another rule for when two are the same page.
+- **Concurrency**: everything is `asyncio`. Three limits hold across a whole run: the answers evaluated at once (`evaluate_tasks`), the judge requests in flight (`LLMClient`), and the pages captured live at once (the `semaphore` that eval scripts get). A run shares one browser (`pages.shared_browser()`).
