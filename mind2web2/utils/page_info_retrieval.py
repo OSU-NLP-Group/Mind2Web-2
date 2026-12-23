@@ -25,6 +25,8 @@ from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from .pdf import is_pdf
 
+INSTALL_BROWSER = "uv run patchright install --no-shell chromium"
+
 WINDOW = {"width": 1100, "height": 750}
 """Size of the browser window, in CSS pixels."""
 MAX_HEIGHT = 16_000
@@ -132,6 +134,13 @@ def detect_block(status: Optional[int], title: str, text: str) -> Optional[str]:
     return None
 
 
+class BrowserNotInstalled(Exception):
+    """The browser that captures pages is not installed."""
+
+    def __init__(self):
+        super().__init__(f"The browser that captures webpages is not installed. To install it, run: {INSTALL_BROWSER}")
+
+
 @dataclass
 class Capture:
     """The outcome of capturing one URL.
@@ -212,7 +221,7 @@ class BatchBrowserManager:
         await self.stop()
 
     async def start(self):
-        """Launch the browser if it is not running."""
+        """Launch the browser if it is not running; raises :class:`BrowserNotInstalled` if there is none."""
         if self.browser is not None:
             return
         self.playwright = await async_playwright().start()
@@ -225,8 +234,10 @@ class BatchBrowserManager:
                 args=["--disable-site-isolation-trials"],
             )
             version = await (await browser.new_browser_cdp_session()).send("Browser.getVersion")
-        except BaseException:
+        except BaseException as exc:
             await self.stop()
+            if isinstance(exc, PlaywrightError) and "Executable doesn't exist" in exc.message:
+                raise BrowserNotInstalled from exc
             raise
         self._user_agent = version["userAgent"].replace("HeadlessChrome", "Chrome")
         self.browser = browser

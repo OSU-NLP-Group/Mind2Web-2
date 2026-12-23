@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from mind2web2.submission import list_answer_files
 from mind2web2.utils.cache_filesys import CacheFileSys, Entry
-from mind2web2.utils.page_info_retrieval import BatchBrowserManager, html_to_markdown
+from mind2web2.utils.page_info_retrieval import BatchBrowserManager, BrowserNotInstalled, html_to_markdown
 from mind2web2.utils.pdf import is_pdf
 from mind2web2.utils.url_tools import web_url
 
@@ -321,8 +321,11 @@ async def upload_mhtml(task_id: str, url: str, session: CurrentSession, file: Up
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "page.mhtml"
         path.write_bytes(await file.read())
-        async with BatchBrowserManager(max_retries=1) as browser:
-            page = await browser.capture(path.as_uri(), logger)
+        try:
+            async with BatchBrowserManager(max_retries=1) as browser:
+                page = await browser.capture(path.as_uri(), logger)
+        except BrowserNotInstalled as exc:
+            raise HTTPException(503, str(exc)) from exc
     if not page.ok or not page.text.strip():
         raise HTTPException(422, f"The file shows no page to store ({page.error or 'it has no text'})")
     entry = await asyncio.to_thread(cache.put_web, entry.url, page.text, *page.screenshot)

@@ -7,7 +7,6 @@ import re
 from urllib.parse import urlsplit
 
 import pytest
-from patchright.async_api import Error as PlaywrightError
 
 from judging import png
 from mind2web2 import cli, crawl
@@ -234,15 +233,11 @@ def test_cache_command_exit_status(tmp_path, monkeypatch, capsys):
 
 
 def test_cache_command_says_how_to_install_a_missing_browser(tmp_path, monkeypatch, capsys):
-    class MissingBrowser(StubBrowser):
-        async def __aenter__(self):
-            raise PlaywrightError("BrowserType.launch: Executable doesn't exist")
-
-    monkeypatch.setattr(cache_command, "BatchBrowserManager", MissingBrowser)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "browsers"))
     write_answers(tmp_path, ["See https://a.example/article."])
     assert run_cache(tmp_path) == 1
     err = capsys.readouterr().err
-    assert "patchright install --no-shell chromium" in err and "Executable doesn't exist" in err
+    assert err.endswith("is not installed. To install it, run: uv run patchright install --no-shell chromium\n")
     assert task_cache(tmp_path).entries() == []  # not recorded as failures of the pages
 
 
