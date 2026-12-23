@@ -57,8 +57,7 @@ Every log is written twice: a readable `.log` file (INFO and above) and a `.json
 - `normalize_url_simple(url)`: `normalize_url_keep_case(url)` lowercased; the form under which cache lookups disregard letter case
 - `remove_utm_parameters(url)`: Strip all `utm_*` query params
 - `normalize_url_for_browser(url)`: Ensure URL has protocol for navigation
-- `regex_find_urls(text)`: `http(s)://` and `www.` URLs in Markdown or plain text, in order of appearance; keeps balanced parentheses and brackets (Wikipedia titles, `?filter[type]=x`) and `|`, removes Markdown escapes, emphasis delimiters, and trailing punctuation, stops at CJK punctuation
-- `URLs` Pydantic model: For LLM structured output of URL lists
+- `regex_find_urls(text)`: `http(s)://` and `www.` URLs, and URLs that begin with their host if they have a path and a known top-level domain (`example.com/page`), in Markdown or plain text, in order of appearance; keeps balanced parentheses and brackets (Wikipedia titles, `?filter[type]=x`) and `|`, removes Markdown escapes, emphasis delimiters, and trailing punctuation, stops at CJK punctuation
 
 ### load_eval_script.py — Dynamic Script Loading
 `load_eval_script(path)`: Dynamically imports a Python file and returns its `evaluate_answer` coroutine.
