@@ -1,80 +1,53 @@
+"""The API of eval scripts: build a rubric tree, extract what an answer says, and verify it.
+
+A script creates one :class:`Evaluator` per answer::
+
+    evaluator = Evaluator()
+    root = evaluator.initialize(task_id="...", client=client, answer=answer, ...)
+    event = await evaluator.extract("Extract the event the answer names.", Event)
+    leaf = evaluator.add_leaf(id="date", desc="The event's date is correct.", parent=root, critical=True)
+    await evaluator.verify(f"The event is on {event.date}.", leaf, sources=event.url)
+    return evaluator.get_summary()
+"""
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass  # @dataclass
-from enum import Enum, auto  # Enum type (auto for auto-increment values)
-from typing import List, Optional, Union, Type, Tuple, Any
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Type, Union
 
 from pydantic import BaseModel
 
-from .eval_toolkit import create_evaluator, Extractor, Verifier
-from .llm_client.judge import DEFAULT_JUDGE_MODEL, JudgeError
-from .verification_tree import VerificationNode, AggregationStrategy
+from .eval_toolkit import Extractor, Verifier, create_evaluator
+from .llm_client.judge import DEFAULT_JUDGE_MODEL
+from .verification_tree import AggregationStrategy, VerificationNode
 
-class SourceKind(Enum):
-    NONE = auto()
-    SINGLE_URL = auto()
-    MULTI_URLS = auto()
-
-
-@dataclass
-class SourceBundle:
-    kind: SourceKind
-    urls: List[str]  # Empty list represents None
-
-
-def _normalize_sources(sources: Union[str, List[str], None]) -> SourceBundle:
-    """Normalize user-provided sources to SourceBundle"""
-    if sources is None:
-        return SourceBundle(SourceKind.NONE, [])
-    if isinstance(sources, str):
-        return SourceBundle(SourceKind.SINGLE_URL, [sources])
-    if isinstance(sources, list):
-        if len(sources) == 0:
-            return SourceBundle(SourceKind.NONE, [])
-        if len(sources) == 1:
-            return SourceBundle(SourceKind.SINGLE_URL, sources)
-        return SourceBundle(SourceKind.MULTI_URLS, sources)
-    raise TypeError(f"Unsupported sources type: {type(sources)}")
+#: What a claim is verified against: one URL, several, or nothing.
+Sources = Union[str, Sequence[str], None]
 
 
 class Evaluator:
-    """
-    LLM-as-a-Judge evaluator
+    """Evaluates one answer: holds its rubric tree, and extracts and verifies with the LLM judge.
 
-    Unified evaluation task executor, providing simple extract and verify interfaces,
-    automatically handling routing, Sequential dependencies, and result allocation.
+    The tree is built with :meth:`add_parallel`, :meth:`add_sequential`,
+    :meth:`add_leaf`, and :meth:`add_custom_node`, each under ``parent``, by
+    default the root.  A node id that is already taken gets a number appended.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.root: Optional[VerificationNode] = None
         self.extractor: Optional[Extractor] = None
         self.verifier: Optional[Verifier] = None
-        self._task_id: Optional[str] = None
+        self._summary: Dict[str, Any] = {}  # the fields of the summary known from the start
+        self._info: Dict[str, List[Dict[str, Any]]] = {"extraction": [], "ground_truth": [], "custom": []}
+        self._used_node_ids: set[str] = set()
 
-        # Used to collect information for generating standard format output
-        self._agent_name: Optional[str] = None
-        self._answer_name: Optional[str] = None
-        self._judge_model: Optional[str] = None
-        self._extract_model: Optional[str] = None
-        self._judge_config: Optional[dict] = None
-        self._extraction_results: List[dict] = []
-        self._ground_truth_info: List[dict] = []
-        self._custom_info: List[dict] = []
-
-        # ID uniqueness tracking (safe without lock: asyncio is single-threaded
-        # and _generate_unique_id is synchronous, so no interleaving is possible)
-        self._used_node_ids: set = set()
-        self._parent_child_map: dict[str, str] = {}  # Optimize parent-child relationship lookup
-
-    async def close(self):
+    async def close(self) -> None:
         """Stop the browser this evaluator created for live captures, if it created one.
 
         A browser that was passed in, or shared through
-        :func:`mind2web2.eval_toolkit.shared_browser`, keeps running: its creator stops it.
+        :func:`mind2web2.pages.shared_browser`, keeps running: its creator stops it.
         """
-        if self.extractor and self.extractor.owns_browser:
-            await self.extractor.browser_manager.stop()
+        if self.extractor:
+            await self.extractor.pages.close()
 
     def initialize(
             self,
@@ -82,279 +55,83 @@ class Evaluator:
             strategy: AggregationStrategy = AggregationStrategy.PARALLEL,
             agent_name: Optional[str] = None,
             answer_name: Optional[str] = None,
-            **evaluator_kwargs
+            **evaluator_kwargs: Any,
     ) -> VerificationNode:
+        """Prepare the evaluation of one answer; returns the root of its rubric tree.
+
+        ``strategy`` is how the root combines its children.  The other keyword
+        arguments, such as ``client``, ``answer``, and ``global_cache``, are
+        those of :func:`mind2web2.eval_toolkit.create_evaluator`.
         """
-        One-stop evaluator initialization
-
-        Args:
-            task_id: Task identifier
-            strategy: Root node aggregation strategy
-            agent_name: Agent name
-            answer_name: Answer name
-            **evaluator_kwargs: Parameters passed to create_evaluator
-
-        Returns:
-            Created root node
-        """
-        self._task_id = task_id
-        self._agent_name = agent_name or "unknown_agent"
-        self._answer_name = answer_name or "unknown_answer"
-
-        # Automatically generate task desc
-        if 'task_description' not in evaluator_kwargs:
-            evaluator_kwargs['task_description'] = f"Evaluation for {task_id}"
-
-        # Create root node (non-critical node)
-        self.root = VerificationNode(
-            id="root",
-            desc=evaluator_kwargs['task_description'],
-            critical=False,
-            strategy=strategy
-        )
-
-        # Register root node ID
+        evaluator_kwargs.setdefault("task_description", f"Evaluation for {task_id}")
+        self.root = VerificationNode(id="root", desc=evaluator_kwargs["task_description"], strategy=strategy)
         self._used_node_ids.add("root")
-
-        # Create extractor and verifier
         self.extractor, self.verifier = create_evaluator(**evaluator_kwargs)
 
-        # Record model information.  A client with a judge configuration sends every
-        # request to the judge model, whatever model the eval script names.
-        judge = getattr(evaluator_kwargs.get('client'), 'judge', None)
-        if judge is not None:
-            self._judge_model = self._extract_model = judge.model
-            self._judge_config = judge.describe()
-        else:
-            default_model = evaluator_kwargs.get('default_model', DEFAULT_JUDGE_MODEL)
-            self._judge_model = evaluator_kwargs.get('verify_model', default_model)
-            self._extract_model = evaluator_kwargs.get('extract_model', default_model)
-
+        # An LLMClient sends every request to its judge, whatever model the eval script names
+        judge = getattr(evaluator_kwargs.get("client"), "judge", None)
+        default_model = evaluator_kwargs.get("default_model", DEFAULT_JUDGE_MODEL)
+        self._summary = {
+            "agent_name": agent_name or "unknown_agent",
+            "answer_name": answer_name or "unknown_answer",
+            "judge_model": judge.model if judge else evaluator_kwargs.get("verify_model") or default_model,
+            "extract_model": judge.model if judge else evaluator_kwargs.get("extract_model") or default_model,
+            "judge": judge.describe() if judge else None,
+        }
         return self.root
 
+    # ------------------------------------------------------------------ the rubric tree
 
-    def add_custom_node(
-            self,
-            result: bool,  # Any binary judgment result
-            id: str,
-            desc: str,
-            parent: Optional[VerificationNode] = None,
-            critical: bool = True # Typically critical for custom nodes
-    ) -> VerificationNode:
-        """
-        Add custom judgment node - directly pass judgment result
-
-        Args:
-            result: Judgment result (True/False)
-            id: Node ID
-            desc: Node description
-            parent: Parent node
-            critical: Whether it's a critical node
-
-        Returns:
-            Created verification node
-
-        Examples:
-            # Existence check
-            evaluator.add_custom_node(
-                advisor_info is not None and advisor_info.name is not None,
-                "advisor_exists",
-                "Advisor information exists"
-            )
-
-            # Value range check
-            evaluator.add_custom_node(
-                200 <= total_price <= 600,
-                "price_in_range",
-                f"Total price ${total_price} is within budget range"
-            )
-
-            # Format verification
-            evaluator.add_custom_node(
-                url.startswith("https://www.ikea.com/"),
-                "valid_ikea_url",
-                "URL is from IKEA website"
-            )
-
-            # Complex logic combination
-            evaluator.add_custom_node(
-                len(items) == 5 and all(item.color == "white" for item in items),
-                "requirements_met",
-                "All 5 items found and all are white"
-            )
-        """
-        unique_id = self._generate_unique_id(id)
-
-        node = VerificationNode(
-            id=unique_id,
-            desc=desc,
-            critical=critical,
-            score=1.0 if result else 0.0,
-            status="passed" if result else "failed"
-        )
-
+    def _add(self, id: str, parent: Optional[VerificationNode], **fields: Any) -> VerificationNode:
+        unique_id, number = id, 0
+        while unique_id in self._used_node_ids:
+            number += 1
+            unique_id = f"{id}_{number}"
+        node = VerificationNode(id=unique_id, **fields)
         (parent or self.root).add_node(node)
-        return node
-
-    # For backward compatibility, can keep an alias
-    def add_existence_node(self, result: bool, id: str, desc: str, **kwargs) -> VerificationNode:
-        """Convenient method for existence check (alias for add_custom_node)"""
-        return self.add_custom_node(result, id, desc, **kwargs)
-
-
-    def _generate_unique_id(self, base_id: str) -> str:
-        """Generate unique ID based on base_id."""
-        if base_id not in self._used_node_ids:
-            self._used_node_ids.add(base_id)
-            return base_id
-
-        counter = 1
-        while f"{base_id}_{counter}" in self._used_node_ids:
-            counter += 1
-
-        unique_id = f"{base_id}_{counter}"
         self._used_node_ids.add(unique_id)
-        return unique_id
-
-
-    def add_parallel(
-            self,
-            id: str,
-            desc: str,
-            parent: Optional[VerificationNode] = None,
-            **kwargs
-    ) -> VerificationNode:
-        """Add parallel node"""
-        unique_id = self._generate_unique_id(id)
-
-        node = VerificationNode(
-            id=unique_id,
-            desc=desc,
-            strategy=AggregationStrategy.PARALLEL,
-            **kwargs
-        )
-        (parent or self.root).add_node(node)
         return node
 
-    def add_sequential(
-            self,
-            id: str,
-            desc: str,
-            parent: Optional[VerificationNode] = None,
-            **kwargs
-    ) -> VerificationNode:
-        """Add sequential node"""
-        unique_id = self._generate_unique_id(id)
+    def add_parallel(self, id: str, desc: str, parent: Optional[VerificationNode] = None,
+                     **kwargs: Any) -> VerificationNode:
+        """Add a node whose children are scored independently of each other."""
+        return self._add(id, parent, desc=desc, strategy=AggregationStrategy.PARALLEL, **kwargs)
 
-        node = VerificationNode(
-            id=unique_id,
-            desc=desc,
-            strategy=AggregationStrategy.SEQUENTIAL,
-            **kwargs
-        )
-        (parent or self.root).add_node(node)
-        return node
+    def add_sequential(self, id: str, desc: str, parent: Optional[VerificationNode] = None,
+                       **kwargs: Any) -> VerificationNode:
+        """Add a node whose children depend on each other: after the first that is not fully passed, the rest count as 0."""
+        return self._add(id, parent, desc=desc, strategy=AggregationStrategy.SEQUENTIAL, **kwargs)
 
-    def add_leaf(
-            self,
-            id: str,
-            desc: str,
-            parent: Optional[VerificationNode] = None,
-            critical: bool = False,
-            score: float = 0.0,
-            status="initialized",
-            **kwargs
-    ) -> VerificationNode:
-        """Add leaf node"""
-        unique_id = self._generate_unique_id(id)
+    def add_leaf(self, id: str, desc: str, parent: Optional[VerificationNode] = None, critical: bool = False,
+                 score: float = 0.0, status: str = "initialized", **kwargs: Any) -> VerificationNode:
+        """Add a leaf, whose outcome :meth:`verify` then writes into it."""
         if score not in (0.0, 1.0):
             raise ValueError(f"Leaf nodes must have binary scores (0.0 or 1.0), got {score}")
+        return self._add(id, parent, desc=desc, critical=critical, score=score, status=status, **kwargs)
 
-        valid_statuses = {"passed", "failed", "skipped", "initialized"}
-        if status not in valid_statuses:
-            raise ValueError(f"Invalid leaf status '{status}', must be one of {valid_statuses}")
+    def add_custom_node(self, result: bool, id: str, desc: str, parent: Optional[VerificationNode] = None,
+                        critical: bool = True) -> VerificationNode:
+        """Add a leaf whose outcome the script determined itself, without the judge.
 
-        node = VerificationNode(
-            id=unique_id,
-            desc=desc,
-            critical=critical,
-            score=score,
-            status=status,
-            **kwargs
-        )
+        Examples::
 
-        parent_node = parent or self.root
-        parent_node.add_node(node)
-
-        # Update parent-child relationship mapping (for quick lookup)
-        self._parent_child_map[unique_id] = parent_node.id
-
-        return node
-
-    def _record_extraction(self, result: BaseModel, extraction_name: str = "extraction"):
-        """Record extraction result"""
-        if hasattr(result, 'dict'):
-            self._extraction_results.append({
-                "type": extraction_name,
-                "result": result.dict()
-            })
-        else:
-            self._extraction_results.append({
-                "type": extraction_name,
-                "result": result
-            })
-
-    def add_ground_truth(self, gt_info: dict, gt_type: str = "ground_truth"):
-        """Add Ground Truth information"""
-        self._ground_truth_info.append({
-            "type": gt_type,
-            "info": gt_info
-        })
-
-    def add_custom_info(
-            self,
-            info: dict,
-            info_type: str = "custom",
-            info_name: Optional[str] = None
-    ) -> None:
+            evaluator.add_custom_node(info.name is not None, "name_given", "The answer names an advisor", parent=root)
+            evaluator.add_custom_node(200 <= total <= 600, "within_budget", "The total is within the budget")
         """
-        Add custom information to evaluation summary
+        return self._add(id, parent, desc=desc, critical=critical, score=1.0 if result else 0.0,
+                         status="passed" if result else "failed")
 
-        Args:
-            info: Information dictionary to add
-            info_type: Information type identifier
-            info_name: Optional information name, if not provided, use info_type
+    # ------------------------------------------------------------------ information kept with the result
 
-        Examples:
-            # Simple usage
-            evaluator.add_custom_info(
-                {"total_urls_checked": 15, "valid_urls": 12},
-                "url_statistics"
-            )
+    def add_ground_truth(self, gt_info: dict, gt_type: str = "ground_truth") -> None:
+        """Keep reference information about the task with the result."""
+        self._info["ground_truth"].append({gt_type: gt_info})
 
-            # Usage with name
-            evaluator.add_custom_info(
-                {"model_version": "gpt-4", "temperature": 0.7},
-                "llm_config",
-                "verification_settings"
-            )
+    def add_custom_info(self, info: dict, info_type: str = "custom", info_name: Optional[str] = None) -> None:
+        """Keep any other information with the result, under ``info_name``, or else ``info_type``."""
+        self._info["custom"].append({info_name or info_type: info})
 
-            # Complex information
-            evaluator.add_custom_info({
-                "execution_time": 45.2,
-                "memory_usage": "128MB",
-                "errors_encountered": ["timeout on url1", "invalid json response"]
-            }, "performance_metrics")
-        """
-        entry = {
-            "type": info_type,
-            "info": info
-        }
-
-        if info_name:
-            entry["name"] = info_name
-
-        self._custom_info.append(entry)
+    # ------------------------------------------------------------------ the judge
 
     async def extract(
             self,
@@ -362,455 +139,162 @@ class Evaluator:
             template_class: Type[BaseModel],
             extraction_name: str = "extraction",
             source: Optional[str] = None,
-            additional_instruction: str | None = None,
-            **kwargs
+            additional_instruction: Optional[str] = None,
+            use_screenshot: bool = True,
     ) -> BaseModel:
-        """
-        Unified extraction method - Intelligent routing, automatic result recording
+        """Fill in ``template_class`` as ``prompt`` says, from the answer, or from the page at ``source``.
 
-        Args:
-            prompt: Extraction instruction
-            template_class: Output template class
-            extraction_name: Name of extraction result (for identification in summary)
-            source: Data source
-                   None -> Extract from answer (simple_extract)
-                   str -> Extract from URL (extract_from_url)
-            **kwargs: Other parameters
-
-        Returns:
-            Extracted result
+        The result is kept with the evaluation's result as ``extraction_name``.
+        If the page is unavailable, its fields are empty (see
+        :func:`mind2web2.eval_toolkit.empty_extraction`).
         """
         if not self.extractor:
             raise ValueError("Evaluator not initialized. Call initialize() first.")
-
-        # Intelligent routing
-        if source is None:
-            result = await self.extractor.simple_extract(prompt, template_class,
-                                                         additional_instruction=additional_instruction or "None",
-                                                         **kwargs)
-        elif isinstance(source, str):
-            result = await self.extractor.extract_from_url(prompt, source, template_class,
-                                                           additional_instruction=additional_instruction or "None",
-                                                           **kwargs)
-        else:
-            raise ValueError(f"Invalid source type: {type(source)}")
-
-        # Default always record extraction result
-        self._record_extraction(result, extraction_name)
-
+        result = await self.extractor.extract(prompt, template_class, source,
+                                              additional_instruction=additional_instruction,
+                                              use_screenshot=use_screenshot)
+        self._info["extraction"].append({extraction_name: result.model_dump()})
         return result
-
-
-    async def batch_verify(
-        self,
-        claims_and_sources: List[
-            Tuple[
-                str,                           # claim
-                Union[str, List[str], None],   # sources
-                VerificationNode,              # node
-                Optional[str]                  # additional_instruction (Can be None)
-            ]
-        ],
-        **kwargs: Any,
-    ) -> List[bool | Exception]:
-        """
-        Parallel verification of multiple leaf nodes (Parallel aggregation scenario).
-
-        Parameters
-        ----------
-        claims_and_sources
-            Each element in the list must be a tuple of length 4:
-            (claim, sources, node, additional_instruction)
-                • claim: Claim text to verify
-                • sources: None / Single URL / Multiple URLs
-                • node: VerificationNode to write result into
-                • additional_instruction: Exclusive supplement instruction for this verification; Can be None
-        **kwargs
-            Pass-through to `self.verify()`'s other parameters (e.g., temperature, etc.)
-
-        Returns
-        -------
-        List[bool | Exception]
-            Corresponds to input order; If internal throws exception, returns exception object.
-
-        Raises
-        ------
-        JudgeError
-            If any verification's judge request failed for good.  The answer then
-            cannot be scored, so the first such error is raised, after the other
-            verifications have finished, instead of being returned.
-        """
-        tasks = []
-        for claim, sources, node, add_ins in claims_and_sources:
-            task = self.verify(
-                claim=claim,
-                node=node,
-                sources=sources,
-                additional_instruction=add_ins,  # ← Each independent instruction
-                **kwargs,
-            )
-            tasks.append(task)
-
-        # Parallel execution; Maintain return order
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        judge_error = next((r for r in results if isinstance(r, JudgeError)), None)
-        if judge_error is not None:
-            raise judge_error
-        return results
-
-    def _generate_verification_op_id(self, node: Optional[VerificationNode]) -> str:
-        """Generate verification operation ID"""
-        import uuid
-        if node:
-            return f"verify_{node.id}_{uuid.uuid4().hex[:6]}"
-        else:
-            return f"verify_standalone_{uuid.uuid4().hex[:6]}"
 
     async def verify(
             self,
             claim: str,
-            node: Optional[VerificationNode],  # Changed to Optional
-            sources: Union[str, List[str], None] = None,
+            node: Optional[VerificationNode],
+            sources: Sources = None,
             *,
             extra_prerequisites: Optional[List[VerificationNode]] = None,
-            additional_instruction: str = "None",
-            **kwargs,
+            additional_instruction: Optional[str] = None,
+            use_screenshot: bool = True,
     ) -> bool:
-        """Verify a claim, against its sources if given, and write the outcome into ``node``.
+        """Have the judge verify ``claim``, write the outcome into ``node``, and return it.
 
-        Returns whether the claim was verified.  A failure while verifying, such as
-        a page that cannot be loaded, marks the node as failed and returns False.
-        A :class:`JudgeError` (a judge request that failed for good) propagates
-        instead, because the answer then cannot be scored.
+        With ``sources``, the claim holds if one of these pages supports it; a
+        page that cannot be loaded does not.  Without them (``None`` or an empty
+        list), the judge decides whether the claim is correct by itself, given
+        the task and the answer.
+
+        A node whose outcome cannot matter any more is skipped, without asking
+        the judge, and counts as failed.  That is the case once a leaf it
+        depends on has failed or was skipped: a leaf below a critical sibling
+        of the node or of one of its ancestors, below an earlier sibling under
+        a sequential parent, or below one of ``extra_prerequisites``.
+
+        Raises :class:`~mind2web2.llm_client.JudgeError` if a judge request
+        failed for good, or the evaluation environment did; the answer then
+        cannot be scored.
         """
         if not self.verifier:
             raise ValueError("Evaluator not initialized. Call initialize() first.")
+        urls = _source_urls(sources)
+        if node is not None:
+            failed = self._failed_prerequisite(node, extra_prerequisites or [])
+            if failed is not None:
+                node.score, node.status = 0.0, "skipped"
+                node.evidence = {"claim": claim, "sources": urls, "checks": [], "skipped_because": failed.id}
+                self.verifier.logger.info(
+                    f"Check {node.id} skipped: check {failed.id}, which it depends on, did not pass",
+                    extra={"node_id": node.id, "claim": claim, "skipped_because": failed.id})
+                return False
 
-        main_op_id = self._generate_verification_op_id(node)
-        name = f"Check {node.id}" if node else "A check without a node"
-        verify_context = {
-            "op_id": main_op_id,
-            "node_id": node.id if node else None,
-            "node_desc": node.desc if node else None,
-            "claim": claim,
-            "source_count": len(sources) if isinstance(sources, list) else (1 if sources else 0)
-        }
-        self.verifier.logger.debug(f"Verifying {name[:1].lower()}{name[1:]}", extra=verify_context)
+        checks = await self.verifier.verify(claim, urls, additional_instruction=additional_instruction,
+                                            use_screenshot=use_screenshot, node_id=node.id if node else None)
+        passed = any(check["passed"] for check in checks)
+        if node is not None:
+            node.score, node.status = (1.0, "passed") if passed else (0.0, "failed")
+            node.evidence = {"claim": claim, "sources": urls, "checks": checks}
+        return passed
 
-        try:
+    async def batch_verify(
+            self,
+            claims_and_sources: Sequence[Tuple[str, Sources, Optional[VerificationNode], Optional[str]]],
+            **kwargs: Any,
+    ) -> List[bool]:
+        """Verify several claims at once; each is given as ``(claim, sources, node, additional_instruction)``.
 
-            if node:
-                node.evidence = None  # the evidence of an earlier verification of the node does not carry over
-                # Get all preceding leaf nodes
-                prerequisite_leaves = self._get_auto_preconditions(node, extra_prerequisites=extra_prerequisites)
-
-                # Check if there are failed preceding conditions
-                failed_prereq_id = self._check_preconditions_failed(prerequisite_leaves)
-                if failed_prereq_id:
-                    node.score = 0.0
-                    node.status = "skipped"
-                    node.evidence = {"claim": claim, "sources": _normalize_sources(sources).urls, "checks": [],
-                                     "skipped_because": failed_prereq_id}
-                    self.verifier.logger.info(
-                        f"Check {node.id} skipped: check {failed_prereq_id}, which it depends on, did not pass",
-                        extra={**verify_context, "skipped_due_to": failed_prereq_id, "status": "skipped"}
-                    )
-                    return False
-
-            # 2. Prepare parameters
-            verify_kwargs = dict(
-                claim=claim,
-                node=node,
-                additional_instruction=additional_instruction,
-                op_id=main_op_id,  # Pass op_id to lower layer
-                **kwargs,
-            )
-
-            # 3. Routing verification
-            bundle = _normalize_sources(sources)
-
-            match bundle.kind:
-                case SourceKind.NONE:
-                    result = await self.verifier.simple_verify(**verify_kwargs)
-
-                case SourceKind.SINGLE_URL:
-                    result = await self.verifier.verify_by_url(
-                        url=bundle.urls[0],
-                        **verify_kwargs
-                    )
-
-                case SourceKind.MULTI_URLS:
-                    result = await self.verifier.verify_by_urls(
-                        urls=bundle.urls,
-                        **verify_kwargs
-                    )
-
-                case _:
-                    raise ValueError(f"Unsupported SourceKind: {bundle.kind}")
-
-            return result
-
-        except JudgeError:
-            raise
-
-        except Exception as e:
-            if node:
-                node.score = 0.0
-                node.status = "failed"
-                try:
-                    urls = _normalize_sources(sources).urls
-                except TypeError:  # the sources themselves are what failed
-                    urls = []
-                # Keeps the checks this call recorded before the error
-                node.evidence = {**(node.evidence or {"claim": claim, "sources": urls, "checks": []}),
-                                 "error": f"{type(e).__name__}: {e}"}
-            self.verifier.logger.error(f"{name} failed with an error, so it counts as failed: {e}",
-                                       extra={**verify_context, "status": "error"}, exc_info=True)
-            return False
-
-    def _get_auto_preconditions(self, node: VerificationNode,
-                                extra_prerequisites: Optional[List[VerificationNode]] = None) -> List[VerificationNode]:
+        ``kwargs`` are passed to every :meth:`verify`.  Whether a node is
+        skipped is decided when the batch starts, so claims that depend on each
+        other belong in separate batches.
         """
-        Get all blocking dependencies (deep detection)
-        Iterate up to root, collect critical brothers and sequential preceding nodes in each layer
-        Also handle additional prerequisites
-        """
-        # Use set to avoid repetition, use dict to save ID to node mapping
-        blocking_dep_ids = set()
-        id_to_node = {}
+        outcomes = await asyncio.gather(
+            *(self.verify(claim, node, sources, additional_instruction=instruction, **kwargs)
+              for claim, sources, node, instruction in claims_and_sources),
+            return_exceptions=True)  # so that no check is still running when an error is raised
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        return outcomes
 
-        # 1. First handle additional prerequisites
-        if extra_prerequisites:
-            if node in extra_prerequisites:
-                raise ValueError("A node cannot depend on itself.")
+    def _failed_prerequisite(self, node: VerificationNode,
+                             extra: Sequence[VerificationNode]) -> Optional[VerificationNode]:
+        """A failed or skipped leaf that ``node`` depends on, as :meth:`verify` describes, or ``None``."""
+        if any(other is node for other in extra):
+            raise ValueError("A node cannot depend on itself.")
+        prerequisites = list(extra)
+        path = _path(self.root, node)
+        for parent, child in reversed(list(zip(path, path[1:]))):  # from the node up to the root
+            earlier = parent.strategy is AggregationStrategy.SEQUENTIAL
+            for sibling in parent.children:
+                if sibling is child:
+                    earlier = False
+                elif sibling.critical or earlier:
+                    prerequisites.append(sibling)
+        return next((leaf for prerequisite in prerequisites for leaf in _leaves(prerequisite)
+                     if leaf.status in ("failed", "skipped")), None)
 
-            for extra_node in extra_prerequisites:
-                leaf_nodes = self._get_all_leaf_nodes(extra_node)
-
-
-                for leaf in leaf_nodes:
-                    if leaf.id not in blocking_dep_ids:
-                        blocking_dep_ids.add(leaf.id)
-                        id_to_node[leaf.id] = leaf
-
-        # 2. Then handle automatic dependencies (iterate up)
-        current_node = node
-
-        while current_node and current_node != self.root:
-            parent = self._find_parent(current_node)
-            if not parent:
-                break
-
-            # 2.1 Collect Critical sibling nodes (applicable to all strategies)
-            critical_siblings = [
-                child for child in parent.children
-                if child != current_node and child.critical
-            ]
-
-            for critical_sibling in critical_siblings:
-                leaf_nodes = self._get_all_leaf_nodes(critical_sibling)
-                for leaf in leaf_nodes:
-                    if leaf.id not in blocking_dep_ids:
-                        blocking_dep_ids.add(leaf.id)
-                        id_to_node[leaf.id] = leaf
-
-            # 2.2 Collect Sequential preceding nodes (only for sequential strategy)
-            if parent.strategy == AggregationStrategy.SEQUENTIAL:
-                try:
-                    current_index = parent.children.index(current_node)
-                    predecessor_siblings = parent.children[:current_index]
-
-                    for pred_sibling in predecessor_siblings:
-                        leaf_nodes = self._get_all_leaf_nodes(pred_sibling)
-                        for leaf in leaf_nodes:
-                            if leaf.id not in blocking_dep_ids:
-                                blocking_dep_ids.add(leaf.id)
-                                id_to_node[leaf.id] = leaf
-
-                except ValueError:
-                    pass
-
-            # 2.3 Up one layer
-            current_node = parent
-
-        # Return deduplicated node list
-        return list(id_to_node.values())
-
-
-
-    def _get_all_leaf_nodes(self, node: VerificationNode) -> List[VerificationNode]:
-        """
-        Recursively get all leaf nodes under a node
-        """
-        if not node.children:  # Leaf node
-            return [node]
-
-        leaf_nodes = []
-        for child in node.children:
-            leaf_nodes.extend(self._get_all_leaf_nodes(child))
-
-        return leaf_nodes
-
-    def _check_preconditions_failed(self, prerequisite_leaves: List[VerificationNode]) -> Optional[str]:
-        """
-        Check if preceding conditions are failed
-
-        Returns:
-            If there are failed preceding conditions, return the ID of the failed node; Otherwise return None
-        """
-        for leaf in prerequisite_leaves:
-            # When a leaf node fails or is skipped, subsequent nodes should be skipped
-            if leaf.status in ("failed", "skipped"):
-                return leaf.id
-        return None
-
-    def _find_parent(self, target: VerificationNode) -> Optional[VerificationNode]:
-        """Optimized parent node lookup - Use cached mapping"""
-        parent_id = self._parent_child_map.get(target.id)
-        if parent_id:
-            return self.find_node(parent_id)
-
-        # If mapping is not found, fall back to recursive search and update mapping
-        parent = self._find_parent_recursive(target, self.root)
-        if parent:
-            self._parent_child_map[target.id] = parent.id
-        return parent
-
-    def _find_parent_recursive(self, target: VerificationNode, current: VerificationNode) -> Optional[VerificationNode]:
-        """Recursive search for parent node"""
-        if target in current.children:
-            return current
-        for child in current.children:
-            result = self._find_parent_recursive(target, child)
-            if result:
-                return result
-        return None
-
+    # ------------------------------------------------------------------ the result
 
     def score(self) -> float:
-        """Get total evaluation score"""
-        return 0.0 if not self.root else self.root.aggregated_score
-
-    def _calculate_tree_stats(self) -> dict:
-        """Calculate verification tree statistics"""
-        if not self.root:
-            return {"depth": 0, "total_nodes": 0, "leaf_nodes": 0}
-
-        def _get_tree_stats(node, current_depth=0):
-            stats = {
-                "max_depth": current_depth,
-                "total_nodes": 1,
-                "leaf_nodes": 1 if not node.children else 0
-            }
-
-            for child in node.children:
-                child_stats = _get_tree_stats(child, current_depth + 1)
-                stats["max_depth"] = max(stats["max_depth"], child_stats["max_depth"])
-                stats["total_nodes"] += child_stats["total_nodes"]
-                stats["leaf_nodes"] += child_stats["leaf_nodes"]
-
-            return stats
-
-        tree_stats = _get_tree_stats(self.root)
-        return {
-            "depth": tree_stats["max_depth"],
-            "total_nodes": tree_stats["total_nodes"],
-            "leaf_nodes": tree_stats["leaf_nodes"]
-        }
-
+        """The answer's score as of now, computed from the outcomes of the leaves."""
+        return self.root.compute_score() if self.root else 0.0
 
     def get_summary(self) -> dict:
-        """Get standard format evaluation summary"""
+        """The result of the evaluation, as ``evaluate_answer`` returns it, once every leaf has its outcome."""
         if not self.root:
-            return {
-                "agent_name": self._agent_name or "unknown_agent",
-                "answer_name": self._answer_name or "unknown_answer",
-                "final_score": 0.0,
-                "judge_model": self._judge_model or "unknown",
-                "extract_model": self._extract_model or "unknown",
-                "eval_breakdown": []
-            }
-
-        # Build info list: Include all information in order
-        info_list = []
-
-        # 1. Add all extraction results
-        for extraction in self._extraction_results:
-            info_list.append({extraction["type"]: extraction["result"]})
-
-        # 2. Add GT information
-        for gt in self._ground_truth_info:
-            info_list.append({gt["type"]: gt["info"]})
-
-        # 3. Add custom information
-        for custom in self._custom_info:
-            if "name" in custom:
-                # If there is a custom name, use name as key
-                info_list.append({custom["name"]: custom["info"]})
-            else:
-                # Otherwise use type as key
-                info_list.append({custom["type"]: custom["info"]})
-
-        # If no info, at least add an empty placeholder
-        if not info_list:
-            info_list.append({"no_info": "No information recorded"})
-
+            raise ValueError("Evaluator not initialized. Call initialize() first.")
+        score = self.root.compute_score(mutate=True)
+        depths = list(_depths(self.root))
         return {
-            "agent_name": self._agent_name,
-            "answer_name": self._answer_name,
-            "final_score": self.score(),
-            "judge_model": self._judge_model,
-            "extract_model": self._extract_model,
-            "judge": self._judge_config,
-            # Judge requests made for this answer (Extractor and Verifier share one record)
+            **self._summary,
+            "final_score": score,
             "judge_usage": self.extractor.usage.as_dict(),
-            "eval_breakdown": [
-                {
-                    "info": info_list,
-                    "verification_tree": self.root.dict(),
-                }
-            ],
-            "tree_statistics": self._calculate_tree_stats()
+            "eval_breakdown": [{
+                "info": [*self._info["extraction"], *self._info["ground_truth"], *self._info["custom"]]
+                        or [{"no_info": "No information recorded"}],
+                "verification_tree": self.root.model_dump(),
+            }],
+            "tree_statistics": {"depth": max(depths), "total_nodes": len(depths),
+                                "leaf_nodes": len(list(_leaves(self.root)))},
         }
 
 
-    def find_node(self, node_id: str) -> Optional[VerificationNode]:
-        """Find node by ID"""
-        if not self.root:
-            return None
-        return self._find_node_recursive(node_id, self.root)
-
-    def _find_node_recursive(self, node_id: str, current: VerificationNode) -> Optional[VerificationNode]:
-        """Recursive search for node"""
-        if current.id == node_id:
-            return current
-        for child in current.children:
-            result = self._find_node_recursive(node_id, child)
-            if result:
-                return result
-        return None
-
-    def get_all_node_ids(self) -> List[str]:
-        """Get list of all used node IDs"""
-        return sorted(list(self._used_node_ids))
-
-    def check_id_available(self, node_id: str) -> bool:
-        """Check if ID is available"""
-        return node_id not in self._used_node_ids
-
-    def get_node_count(self) -> int:
-        """Get total node count"""
-        return len(self._used_node_ids)
+def _source_urls(sources: Sources) -> List[str]:
+    """``sources`` as a list; a missing URL in it stays, as an empty one, since it cannot support the claim."""
+    if sources is None:
+        return []
+    if isinstance(sources, str):
+        return [sources]
+    return [str(url) if url else "" for url in sources]
 
 
-    def _iter_all_nodes(self):
-        """Iterate all nodes"""
-        if not self.root:
-            return
+def _leaves(node: VerificationNode) -> Iterator[VerificationNode]:
+    if not node.children:
+        yield node
+    for child in node.children:
+        yield from _leaves(child)
 
-        def _iter_recursive(node):
-            yield node
-            for child in node.children:
-                yield from _iter_recursive(child)
 
-        yield from _iter_recursive(self.root)
+def _depths(node: VerificationNode, depth: int = 0) -> Iterator[int]:
+    """The depth of every node in the tree below ``node``, which is at ``depth``."""
+    yield depth
+    for child in node.children:
+        yield from _depths(child, depth + 1)
+
+
+def _path(node: VerificationNode, target: VerificationNode) -> List[VerificationNode]:
+    """The nodes from ``node`` down to ``target``, or nothing if it is not below ``node``."""
+    if node is target:
+        return [node]
+    for child in node.children:
+        if below := _path(child, target):
+            return [node, *below]
+    return []

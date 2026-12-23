@@ -1,12 +1,13 @@
-"""PDF detection, download, and parsing (network calls go to a local server)."""
+"""PDF detection, download, and reading (network calls go to a local server)."""
 import asyncio
-import base64
 import time
 
 import pymupdf
+import pytest
 
 from local_site import LocalSite, Route
-from mind2web2.api_tools.tool_pdf import PDFParser, is_pdf
+from mind2web2.api_tools import tool_pdf
+from mind2web2.api_tools.tool_pdf import download_pdf, is_pdf, pdf_pages
 
 
 def _make_pdf(pages: list[str]) -> bytes:
@@ -19,18 +20,18 @@ def _make_pdf(pages: list[str]) -> bytes:
     return data
 
 
-def test_extract_returns_text_and_one_image_per_page():
-    pdf = _make_pdf(["First page about Mind2Web", "Second page"])
-    images, text = asyncio.run(PDFParser().extract(pdf))
-    assert "First page about Mind2Web" in text
-    assert "Second page" in text
-    assert len(images) == 2
-    assert base64.b64decode(images[0])[:2] == b"\xff\xd8"  # JPEG
+def test_the_pages_of_a_pdf_are_read_in_order_with_images_of_the_first_ones(monkeypatch):
+    monkeypatch.setattr(tool_pdf, "MAX_IMAGE_PAGES", 2)
+    monkeypatch.setattr(tool_pdf, "MAX_PAGES", 3)
+    pages = list(pdf_pages(_make_pdf(["First page about Mind2Web", "Second", "Third", "Fourth"]), width=500))
+    assert [text.strip() for text, _ in pages] == ["First page about Mind2Web", "Second", "Third"]
+    assert [image and image.width for _, image in pages] == [500, 500, None]
 
 
-def test_extract_rejects_non_pdf_bytes():
-    assert asyncio.run(PDFParser().extract(b"<html>not a pdf</html>")) == (None, None)
-    assert asyncio.run(PDFParser().extract(b"%PDF-1.4 truncated")) == (None, None)
+@pytest.mark.parametrize("data", [b"<html>not a pdf</html>", b"%PDF-1.4 truncated"])
+def test_reading_something_else_raises_an_error(data):
+    with pytest.raises(Exception):
+        list(pdf_pages(data, width=500))
 
 
 def test_detection_and_download_check_what_the_server_returns():
@@ -44,26 +45,19 @@ def test_detection_and_download_check_what_the_server_returns():
     }
 
     async def check(site: LocalSite):
-        parser = PDFParser()
-        return {path: (await is_pdf(site.url(path)), await parser.fetch(site.url(path)) == pdf)
+        return {path: (await is_pdf(site.url(path)), await download_pdf(site.url(path)))
                 for path in [*routes, "/gone.pdf"]}
 
-    async def final_urls(site: LocalSite):
-        parser = PDFParser()
-        return {path: (await parser.fetch_with_final_url(site.url(path)))[1]
-                for path in ("/paper", "/link.pdf", "/landing.pdf")}
-
     with LocalSite(routes) as site:
+        paper = (pdf, site.url("/paper"))
         assert asyncio.run(check(site)) == {
-            "/paper": (True, True),          # PDF content type
-            "/blob": (True, True),           # %PDF- signature
-            "/landing.pdf": (True, False),   # looks like a PDF, but the download is HTML
-            "/article": (False, False),
-            "/link.pdf": (True, True),       # redirected to /paper
-            "/gone.pdf": (True, False),      # 404
+            "/paper": (True, paper),                      # PDF content type
+            "/blob": (True, (pdf, site.url("/blob"))),    # %PDF- signature
+            "/landing.pdf": (True, None),                 # looks like a PDF, but the download is HTML
+            "/article": (False, None),
+            "/link.pdf": (True, paper),                   # redirected to /paper
+            "/gone.pdf": (True, None),                    # 404
         }
-        assert asyncio.run(final_urls(site)) == {
-            "/paper": site.url("/paper"), "/link.pdf": site.url("/paper"), "/landing.pdf": None}
 
 
 def test_detection_gives_up_after_its_timeout_without_blocking_the_event_loop():

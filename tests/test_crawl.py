@@ -17,7 +17,6 @@ from PIL import Image
 
 from local_site import LocalSite, Route
 from mind2web2 import cli, crawl
-from mind2web2.api_tools.tool_pdf import PDFParser
 from mind2web2.cli import cache as cache_command
 from mind2web2.crawl import cited_pages, group_url_variants
 from mind2web2.utils.cache_filesys import CacheFileSys
@@ -74,7 +73,7 @@ def test_the_cited_pages_are_merged_across_the_answers(tmp_path):
 def test_a_crawl_processes_a_bounded_number_of_urls_at_a_time(tmp_path, monkeypatch):
     active = peak = 0
 
-    async def crawl_one_page(url, cache, pdf_parser, browser, logger, retry_failed=False, variants=()):
+    async def crawl_one_page(url, cache, browser, logger, retry_failed=False, variants=()):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
@@ -250,8 +249,7 @@ def test_failure_records_are_written_off_the_event_loop(tmp_path, monkeypatch):
     monkeypatch.setattr(CacheFileSys, "record_failure", recording)
     monkeypatch.setattr(crawl, "is_pdf", not_a_pdf)
     browser = CaseSensitiveSite({}, unresolvable=("down.test",))
-    outcome = asyncio.run(crawl.crawl_one_page("https://down.test/a", CacheFileSys(str(tmp_path)), PDFParser(),
-                                               browser, LOGGER))
+    outcome = asyncio.run(crawl.crawl_one_page("https://down.test/a", CacheFileSys(str(tmp_path)), browser, LOGGER))
     assert outcome == "failed" and len(threads) == 1 and threads[0] is not threading.main_thread()
 
 

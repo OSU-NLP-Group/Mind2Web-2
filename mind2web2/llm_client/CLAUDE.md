@@ -1,26 +1,25 @@
-# llm_client — The Judge's LLM Client
+# llm_client: The Judge's LLM Client
 
-Chat Completions client used by the judge (and by `mind2web2 cache` for URL extraction).
+Everything that sends a request to the judge goes through `LLMClient`. It is asynchronous only.
 
-## judge.py — Judge Configuration and Accounting
-- `DEFAULT_JUDGE_MODEL = "gpt-6-luna"`: the judge used when none is given. `DEFAULT_JUDGE_REASONING_EFFORT = "max"`: the `reasoning_effort` it is always called with unless another is given.
-- `JudgeConfig(model, reasoning_effort=None, temperature=None)`: the judge model and its request parameters. `reasoning_effort` and `temperature` are sent only when set, except that `gpt-6-luna` without one gets `"max"` (reasoning models reject `temperature`; non-reasoning models reject `reasoning_effort`). `describe()` is recorded in every evaluation result.
-- `JudgeError`: a judge request failed for good (non-retryable error, or transient errors beyond the retry budget). Evaluation code must let it propagate: the answer is then reported as not scored and evaluated again on the next run. After one failed request, the answer's later requests fail without being sent.
-- `JudgeContentError(JudgeError)`: the judge rejected one request because of its content (a refusal or no structured output, a content-filter rejection, an output cut off at the token limit). Evaluation code confines it to the check that made the request (a failed vote, or empty values for an extraction) and records it in `JudgeUsage.rejections`; the answer is scored. Its subclass `ContextLengthError` (HTTP 400 `context_length_exceeded`) is first retried with shorter page text.
-- `JudgeUsage`: requests, failed requests, rejections, page loads failed because of the environment (`harness_failures`), the models the server reported (`served_models`), and token counts (input, cached input, output, reasoning) for one answer; recorded in the result as `judge_usage`.
+## judge.py: Configuration, Errors, Accounting
+- `DEFAULT_JUDGE_MODEL = "gpt-6.1-terra"`. To change the default judge, change it here and add its prices to `TOKEN_PRICES`.
+- `JudgeConfig(model, reasoning_effort=None, temperature=None)`: a parameter that is `None` is not sent. `describe()` is recorded in every result.
+- `JudgeError`: a request failed for good. Let it propagate: the answer is then reported as not scored and evaluated again on the next run, so a judge outage never lowers a score.
+- `JudgeContentError(JudgeError)`: the judge rejected what one request contains (a refusal, the content filter, an output cut off, a request longer than its context). Only the check or extraction that sent it fails; the answer is scored.
+- `JudgeUsage`: requests, tokens (including those read from and written to the prompt cache), failures, and rejections. Each answer has one (`judge_usage` in its result), and `LLMClient.usage` adds up a whole run.
 
-## base_client.py — `LLMClient`
-- `LLMClient(provider="openai" | "azure_openai", is_async, judge=None, base_url=None, retry_seconds=900, ...)`.
-- OpenAI provider: `OPENAI_API_KEY`, and `base_url` or `OPENAI_BASE_URL` for any OpenAI-compatible server (e.g. a LiteLLM proxy). Azure provider: `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT_URL`, `AZURE_OPENAI_API_VERSION`.
-- With `judge` set, every request is sent to `judge.model` with the judge's parameters, replacing whatever `model` / `temperature` / `reasoning_effort` the caller passed (logged once per replaced model). This keeps one judge per run even when an eval script names a model.
-- `response(**kwargs)` / `async_response(**kwargs)`: a Pydantic `response_format` goes to `chat.completions.parse` and returns the parsed object; otherwise `chat.completions.create` returns the message text. `count_token=True` returns `(result, tokens)`.
-- Retries: connection errors, timeouts, and HTTP 408, 409, 429, and 5xx responses (unless the response's `x-should-retry` header says otherwise; the rules the OpenAI SDK uses) are retried with jittered exponential backoff (honoring `retry-after`) until `retry_seconds` have passed; each retry's timeout is cut to the time left, so a request takes about `max(timeout, retry_seconds)` at most (the SDK applies the timeout per phase of an attempt). Exhausted quota and every other error raise `JudgeError` immediately (`JudgeContentError` or `ContextLengthError` for a content rejection). After one request has spent its whole budget unable to connect (connection refused or host name not resolved; a connection timeout counts as a timeout), later requests that cannot connect fail after one attempt until a request succeeds. The SDK's own retries are disabled.
+## prompt_cache.py: Which Parts of a Request Are Cached
+Most requests repeat most of their input, so the order of a prompt's parts decides what a run costs. The rules, explained in the module's docstring:
+- Put what other requests repeat first, and what only this request asks last. Never put anything that varies (a claim, an id, a time) before the page or the answer.
+- Mark the end of a repeated part with `end_of_prefix(part)`. Nothing else is written to the cache, because writing costs 1.25 times the input price.
+- Requests that share a marked prefix must also have the same output schema, model, and reasoning effort: these come before the messages in the cached prefix.
 
-## Usage
-```python
-judge = JudgeConfig(model="gpt-6-luna")
-client = LLMClient(provider="openai", is_async=True, judge=judge)
-verdict, tokens = await client.async_response(
-    messages=[...], response_format=MyPydanticModel, count_token=True,
-)
-```
+`LLMClient` does the rest: it sends the cache parameters, and `PrefixGate` holds back the requests that share a prefix until the first of them has written it. A server that rejects the parameters gets plain requests.
+
+## base_client.py: `LLMClient`
+- `LLMClient(provider="openai" | "azure_openai", judge=None, *, base_url=None, max_concurrent_requests=30, retry_seconds=900, ...)`; the environment variables of each provider are in its docstring.
+- `await client.async_response(**request)`: a Pydantic `response_format` returns the parsed object, otherwise the message text; `count_token=True` returns `(answer, tokens)`.
+- Every request goes to the judge's model with the judge's parameters, whatever the caller passes, so a run never mixes judges.
+- Transient errors are retried until `retry_seconds` have passed; everything else raises `JudgeError` or `JudgeContentError` at once. The SDK's own retries are off.
+- Eval scripts import `LLMClient` from this path, so the file keeps its name.

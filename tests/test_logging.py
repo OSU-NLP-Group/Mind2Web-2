@@ -13,17 +13,17 @@ import sys
 import pytest
 
 from mind2web2 import Evaluator, results
-from mind2web2.eval_toolkit import Verifier
-from mind2web2.llm_client import ContextLengthError
 from mind2web2.cli import evaluate as evaluate_command
-from mind2web2.eval_toolkit import shared_browser
+from mind2web2.eval_toolkit import Verifier
+from mind2web2.llm_client import JudgeContentError
+from mind2web2.pages import shared_browser
 from mind2web2.utils.logging_setup import (MAX_DETAIL_CHARS, JsonLinesFormatter, ReadableFormatter,
                                            cleanup_logger, close_run_logging, configure_run_logging,
                                            create_logger, logging_to)
 
+from judging import LOGGER, ScriptedJudge, on_judge, page_cache
 from offline_eval import FakeLLMClient, SyntheticCache
 from test_evaluate import BrokenJudge, RecordingBrowser, run_evaluate  # noqa: F401  (run_evaluate is a fixture)
-from test_judge_input_limits import LOGGER, ScriptedJudge, evaluator, page_cache
 
 
 def record(message: str, level: int = logging.INFO, exc_info=None, **extra) -> logging.LogRecord:
@@ -183,13 +183,16 @@ def test_a_multi_url_check_logs_each_source_under_its_node_and_then_the_node_out
     assert all(getattr(r, "node_id", None) == "sources" for r in caplog.records if r.levelno >= logging.INFO)
 
 
-def test_a_check_whose_request_stays_too_long_logs_its_outcome(tmp_path, caplog):
-    verifier = evaluator(Verifier, page_cache(tmp_path), ScriptedJudge(ContextLengthError("too long")))
+def test_a_check_whose_requests_the_judge_rejects_logs_each_rejection_and_its_outcome(tmp_path, caplog):
+    verifier = on_judge(Verifier, ScriptedJudge(JudgeContentError("too long")), page_cache(tmp_path))
     with caplog.at_level(logging.INFO, logger=LOGGER.name):
-        assert asyncio.run(verifier.simple_verify("X is Y.")) is False
-    [outcome] = [r for r in caplog.records if r.levelno == logging.INFO]
-    assert outcome.getMessage().endswith("failed: the request was too long for the judge")
-    assert (outcome.status, outcome.passed, outcome.claim) == ("failed", False, "X is Y.")
+        [check] = asyncio.run(verifier.verify("X is Y.", node_id="c1"))
+    assert check["passed"] is False
+    *rejections, outcome = caplog.records
+    assert [r.getMessage() for r in rejections] == [
+        "Check c1: the judge rejected a request, which counts as failed: too long"] * 2
+    assert outcome.getMessage() == "Check c1 failed (0 of 2 votes pass)"
+    assert (outcome.passed, outcome.votes, outcome.claim) == (False, [False, False], "X is Y.")
 
 
 # ------------------------------------------------------------------ mind2web2 evaluate

@@ -1,10 +1,15 @@
+"""The rubric tree of an answer, and how the outcomes of its leaves combine into a score."""
 from __future__ import annotations
+
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator, PrivateAttr
+
+from pydantic import BaseModel, Field, field_validator
+
 
 class AggregationStrategy(str, Enum):
-    """How a parent node combines its children."""
+    """How a parent node combines its children (see :meth:`VerificationNode.compute_score`)."""
+
     PARALLEL = "parallel"
     SEQUENTIAL = "sequential"
 
@@ -18,43 +23,22 @@ class VerificationNode(BaseModel):
     was recorded.  It never affects the score.  Its keys:
 
     - ``claim``: the claim verified; ``sources``: the URLs it was verified against (empty for none).
-    - ``checks``: one record per judgment, in the order they finished: ``url``
-      (``None`` without a source), ``passed``, ``votes`` (every vote cast, one
-      without majority voting), ``reasoning`` (of the vote that decided), and
-      ``note`` when no judgment was made or it did not count (an unavailable
-      page, a request too long for the judge, an error).  A claim with several
-      sources passes on the first source that supports it, and the checks of
-      the other sources stop, so they may be missing.
+    - ``checks``: one record per page checked, or the only one of a claim without sources: ``url`` (``None``
+      without a source), ``passed``, ``votes``, ``reasoning`` (of a vote that decided), and, for a page that is
+      unavailable, a ``note`` instead of votes.  Once a source supports the claim, the others are not checked.
     - ``skipped_because``: the id of the prerequisite whose failure skipped the check, either before it was
       verified or, after it was verified, when its sequential parent counted it as 0 (see :meth:`compute_score`).
-    - ``error``: the error that failed the check before any judgment.
     """
 
-    # Core data
     id: str
     desc: str
     critical: bool = False
     score: float = 0.0
-    status: Literal["passed", "failed", "partial", "skipped", 'initialized'] = 'initialized'
+    status: Literal["passed", "failed", "partial", "skipped", "initialized"] = "initialized"
     strategy: AggregationStrategy = AggregationStrategy.PARALLEL
     children: List["VerificationNode"] = Field(default_factory=list)
     evidence: Optional[Dict[str, Any]] = None
 
-
-    _cached_score: Optional[float] = PrivateAttr(default=None)
-
-    # Backward compatibility
-    @property
-    def claim(self) -> str:
-        """Backward compatibility property."""
-        return self.desc
-
-    @claim.setter
-    def claim(self, value: str) -> None:
-        """Backward compatibility setter."""
-        self.desc = value
-
-    # Validators
     @field_validator("score")
     @classmethod
     def _score_in_range(cls, v: float) -> float:
@@ -75,87 +59,62 @@ class VerificationNode(BaseModel):
             assert score == 0.0
         return v
 
-    def _validate_critical_consistency(self, node: VerificationNode, parent: VerificationNode) -> None:
-        """
-        Validate the consistency constraint for critical nodes:
-        If the parent node is critical, then all its child nodes must also be critical.
-        """
-        if parent.critical and not node.critical:
-            raise ValueError(
-                f"Critical node '{parent.id}' cannot have non-critical child '{node.id}'. "
-                f"All children of critical nodes must also be critical."
-            )
-
-    # Public API
     def add_node(self, node: "VerificationNode") -> None:
-        """Append node as a child."""
+        """Append ``node`` as the last child; the children of a critical node must be critical, too."""
         assert isinstance(node, VerificationNode), "Child must be a VerificationNode"
         assert node is not self, "A node cannot be its own child"
-
-        # Validate critical node consistency
-        if self.critical:
-            self._validate_critical_consistency(node, self)
-
+        if self.critical and not node.critical:
+            raise ValueError(f"Critical node '{self.id}' cannot have non-critical child '{node.id}'. "
+                             f"All children of critical nodes must also be critical.")
         self.children.append(node)
 
-    # Aggregation logic
     @property
     def aggregated_score(self) -> float:
-        if self._cached_score is None:
-            self.compute_score(mutate=True)
-        return self._cached_score
+        """The node's score as of now, as :meth:`compute_score` returns it."""
+        return self.compute_score()
 
     def compute_score(self, *, mutate: bool = False) -> float:
+        """The node's score, computed from the outcomes of the leaves below it.
+
+        A leaf scores 1 if it passed, else 0.  Any other node scores 0 if one of
+        its critical children does not score 1, and otherwise the average of its
+        non-critical children, or 1 if it has none.  Under a ``SEQUENTIAL`` node,
+        the children after the first that does not score 1 count as 0.
+
+        With ``mutate``, the scores and statuses of this node and of all nodes
+        below it are written into the tree, which includes setting the children
+        that count as 0 to ``skipped``.  So use it only once every leaf has its
+        outcome.
         """
-        Pure score calculation. When `mutate=False`, does not write any state;
-        When `mutate=True`, writes score/status back and returns the final score.
-        """
-        # -------- 1. Leaf ----------
         if not self.children:
-            raw_score = self.score  # leaf.score is already 0/1
-            final_status = self.status
-            # Optional: validate leaf legality
+            return self.score
+        scores = [child.compute_score(mutate=mutate) for child in self.children]
+
+        if self.strategy is AggregationStrategy.SEQUENTIAL:
+            imperfect = next((i for i, score in enumerate(scores) if score < 1.0), len(scores))
+            for i in range(imperfect + 1, len(scores)):
+                scores[i] = 0.0
+                if mutate:
+                    self.children[i]._count_as_skipped(because=self.children[imperfect].id)
+
+        critical = [score for score, child in zip(scores, self.children) if child.critical]
+        others = [score for score, child in zip(scores, self.children) if not child.critical]
+        if any(score < 1.0 for score in critical):
+            total = 0.0
         else:
-            # -------- 2. Recursively compute each child (mutate is passed recursively) ----------
-            child_scores = [c.compute_score(mutate=mutate) for c in self.children]
+            total = sum(others) / len(others) if others else 1.0
 
-            # -------- 3. Sequential short-circuit: children after the first imperfect one count as 0 ----------
-            if self.strategy is AggregationStrategy.SEQUENTIAL:
-                valid_until = next(
-                    (idx for idx, s in enumerate(child_scores) if s < 1.0),
-                    len(child_scores)
-                )
-                if valid_until < len(child_scores):
-                    if mutate:
-                        for c in self.children[valid_until + 1:]:
-                            c.score, c.status = 0.0, "skipped"
-                            c._cached_score = 0.0
-                            if c.evidence is not None and not c.evidence.get("skipped_because"):
-                                c.evidence = {**c.evidence, "skipped_because": self.children[valid_until].id}
-                    child_scores = child_scores[:valid_until + 1] + [0] * (len(child_scores) - valid_until - 1)
-
-            # -------- 4. Gate-then-Average ----------
-            crit = [s for s, c in zip(child_scores, self.children) if c.critical]
-            soft = [s for s, c in zip(child_scores, self.children) if not c.critical]
-
-            if crit and any(s < 1.0 for s in crit):
-                raw_score = 0.0
-            elif crit and not soft:
-                raw_score = 1.0
-            else:
-                raw_score = sum(soft) / len(soft) if soft else 1.0
-
-            # status deduction (no longer writes child)
-            if raw_score == 1.0:
-                final_status = "passed"
-            elif raw_score == 0.0:
-                final_status = "failed" if any(c.status == "failed" for c in self.children) else "skipped"
-            else:
-                final_status = "partial"
-
-        # -------- 5. Side-effect write-back / cache ----------
         if mutate:
-            self.score = raw_score
-            self.status = final_status
-            self._cached_score = raw_score
-        return raw_score
+            self.score = total
+            if total == 1.0:
+                self.status = "passed"
+            elif total > 0.0:
+                self.status = "partial"
+            else:
+                self.status = "failed" if any(child.status == "failed" for child in self.children) else "skipped"
+        return total
+
+    def _count_as_skipped(self, because: str) -> None:
+        self.score, self.status = 0.0, "skipped"
+        if self.evidence is not None and not self.evidence.get("skipped_because"):
+            self.evidence = {**self.evidence, "skipped_because": because}

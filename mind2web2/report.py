@@ -613,8 +613,6 @@ def _evidence_rows(evidence: dict, thumbnail_of=None) -> list[str]:
     if evidence.get("skipped_because"):
         rows.append(f'<div class="note">Skipped: check <code>{_e(evidence["skipped_because"])}</code>, '
                     f"which it depends on, did not pass.</div>")
-    if evidence.get("error"):
-        rows.append(f'<div class="note">Failed with an error: {_e(evidence["error"])}</div>')
     checks = evidence.get("checks") or []
     for check in checks:
         thumb = thumbnail_of(check) if thumbnail_of is not None and not check.get("passed") else None

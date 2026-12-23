@@ -12,8 +12,9 @@ from typing import Dict, List, Mapping, Union, Optional
 from tqdm import tqdm
 
 from . import results
-from .eval_toolkit import EvaluatorConfig, HarnessError, browser_for_run
+from .config import EvaluatorConfig
 from .llm_client.judge import DEFAULT_JUDGE_MODEL, JudgeError
+from .pages import HarnessError, browser_for_run
 from .submission import answer_run, list_answer_files, metadata_path
 from .utils.cache_filesys import CacheFileSys
 from .utils.load_eval_script import load_eval_script
@@ -22,23 +23,9 @@ from .utils.logging_setup import cleanup_logger, create_logger, logging_to
 #: The run's log: each answer's outcome and each task's problems (see :mod:`mind2web2.utils.logging_setup`).
 log = logging.getLogger(__name__)
 
-
-class DualSemaphore:
-    """Wrapper to hold both webpage and LLM semaphores."""
-
-    def __init__(self, webpage_semaphore: asyncio.Semaphore, llm_semaphore: asyncio.Semaphore):
-        self.webpage = webpage_semaphore
-        self.llm = llm_semaphore
-        # Default to webpage semaphore for backward compatibility
-        self._default = webpage_semaphore
-
-    async def __aenter__(self):
-        """For backward compatibility with code expecting a single semaphore."""
-        return await self._default.__aenter__()
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """For backward compatibility with code expecting a single semaphore."""
-        return await self._default.__aexit__(exc_type, exc_val, exc_tb)
+#: Answers evaluated at once by default.  An answer's checks run mostly one after another, so this
+#: many answers keep about as many judge requests in flight as the judge client allows by default.
+DEFAULT_MAX_CONCURRENT_ANSWERS = 20
 
 
 # --------------------------------------------------------------------------- #
@@ -98,7 +85,6 @@ async def _eval_one_answer(
         answer_path: Path,
         cache: CacheFileSys,
         webpage_semaphore: asyncio.Semaphore,
-        llm_semaphore: asyncio.Semaphore,
         output_dir: Path,
         script_sha256: Optional[str] = None,
 ):
@@ -133,14 +119,13 @@ async def _eval_one_answer(
                         f"with the judge {model}",
                         extra={"task_id": task_id, "agent_name": agent_name, "answer_name": answer_name})
 
-            dual_semaphore = DualSemaphore(webpage_semaphore, llm_semaphore)
             result: Dict = await eval_fn(
                 client=client,
                 answer=answer_text,
                 agent_name=agent_name,
                 answer_name=answer_name,
                 cache=cache,
-                semaphore=dual_semaphore,
+                semaphore=webpage_semaphore,
                 logger=logger,
                 model=model,
             )
@@ -247,214 +232,140 @@ async def evaluate_task(
         output_dir: Union[str, Path],
         script_path: Union[str, Path],
         overwrite: bool = False,
-        max_concurrent_answers: int = 3,
+        answer_slots: Optional[asyncio.Semaphore] = None,
         webpage_semaphore: Optional[asyncio.Semaphore] = None,
-        llm_semaphore: Optional[asyncio.Semaphore] = None,
         progress: Optional[tqdm] = None,
 ) -> List[Dict]:
-    """Evaluate all answers for a specific task and agent.
+    """Evaluate an agent's answers to one task with the task's eval script; returns the results of those scored.
 
-    Parameters
-    ----------
-    client : LLMClient
-        The LLM client to use for evaluation
-    task_id : str
-        The task identifier
-    agent_name : str
-        The agent name to evaluate
-    answer_dir : Union[str, Path]
-        Base directory containing answers (structure: <answer_dir>/<agent_name>/<task_id>/answer_*.md)
-    cache_dir : Union[str, Path]
-        Directory for cache files
-    output_dir : Union[str, Path]
-        Directory for output results
-    script_path : Union[str, Path]
-        Path to the evaluation script
-    overwrite : bool, default False
-        Evaluate every answer again, even one whose latest result could be
-        reused.  Without it, an answer's latest result is reused, with no judge
-        request, when it records the SHA-256 of the current answer file, the
-        judge configuration of ``client``, the SHA-256 of the eval script, the
-        current default :class:`EvaluatorConfig` settings, the current
-        :data:`mind2web2.results.SCORING_VERSION`, and the current value of
-        :data:`mind2web2.results.EVAL_DATE_VARIABLE`.
-        Changes to the task's cached pages, such as pages recaptured in the
-        Cache Manager, are not detected; evaluate with ``overwrite`` after
-        changing them.  Before an answer is evaluated, its
-        earlier results move to ``results/superseded/`` (see
-        :mod:`mind2web2.results`).
-    max_concurrent_answers : int, default 3
-        Maximum number of concurrent answer evaluations
-    webpage_semaphore : Optional[asyncio.Semaphore], default None
-        Semaphore for controlling concurrent webpage retrieval operations
-    llm_semaphore : Optional[asyncio.Semaphore], default None
-        Semaphore for controlling concurrent LLM API requests
-    progress : Optional[tqdm], default None
-        Progress bar advanced once per answer; without it, the task shows
-        its own bar
+    ``client`` is the judge's :class:`~mind2web2.llm_client.LLMClient`.  The
+    answers are ``<answer_dir>/<agent_name>/<task_id>/answer_<k>.md``, the
+    task's page cache is ``<cache_dir>/<agent_name>/<task_id>/``, and the
+    results go to ``<output_dir>/<agent_name>/<task_id>/`` (layout in
+    :mod:`mind2web2.results`).
 
-    Returns
-    -------
-    List[Dict]
-        List of evaluation results for all answers
+    An answer's latest result is reused, with no judge request, when it scored
+    the same answer file with the same judge configuration, eval script,
+    default :class:`EvaluatorConfig` settings,
+    :data:`mind2web2.results.SCORING_VERSION`, and
+    :data:`mind2web2.results.EVAL_DATE_VARIABLE`, unless ``overwrite``.
+    Changes to the task's cached pages, such as pages recaptured in the Cache
+    Manager, are not detected; evaluate with ``overwrite`` after changing them.
+    Before an answer is evaluated, its earlier results move to
+    ``results/superseded/``.
 
-    Each answer's outcome is logged to the ``mind2web2.eval_runner`` logger:
-    at INFO when the answer was evaluated (its score) or could not be scored
-    (at ERROR, with the reason and where its log is), and at DEBUG when its
-    earlier result was reused.
+    ``answer_slots`` bounds the answers evaluated at once (by default
+    :data:`DEFAULT_MAX_CONCURRENT_ANSWERS`), and ``webpage_semaphore`` the pages
+    captured live at once (by default 5); pass the same ones for several tasks
+    to bound them together.  ``progress`` is advanced once per answer; without
+    it, the task shows its own bar.
+
+    Each answer's outcome is logged to the ``mind2web2.eval_runner`` logger: at
+    INFO its score, at ERROR why it could not be scored and where its log is,
+    and at DEBUG that its earlier result was reused.
 
     Live captures use the browser shared through
-    :func:`mind2web2.eval_toolkit.shared_browser`, or else one browser for
-    the task that is stopped at its end (:func:`mind2web2.eval_toolkit.browser_for_run`).
+    :func:`mind2web2.pages.shared_browser`, or else one browser for the task
+    that is stopped at its end (:func:`mind2web2.pages.browser_for_run`).
     """
-    async with browser_for_run():
-        return await _evaluate_task(
-            client=client,
-            task_id=task_id,
-            agent_name=agent_name,
-            answer_dir=answer_dir,
-            cache_dir=cache_dir,
-            output_dir=output_dir,
-            script_path=script_path,
-            overwrite=overwrite,
-            max_concurrent_answers=max_concurrent_answers,
-            webpage_semaphore=webpage_semaphore,
-            llm_semaphore=llm_semaphore,
-            progress=progress,
-        )
-
-
-async def _evaluate_task(
-        client,
-        task_id: str,
-        agent_name: str,
-        answer_dir: Union[str, Path],
-        cache_dir: Union[str, Path],
-        output_dir: Union[str, Path],
-        script_path: Union[str, Path],
-        overwrite: bool = False,
-        max_concurrent_answers: int = 3,
-        webpage_semaphore: Optional[asyncio.Semaphore] = None,
-        llm_semaphore: Optional[asyncio.Semaphore] = None,
-        progress: Optional[tqdm] = None,
-) -> List[Dict]:
-    """The body of :func:`evaluate_task`, which runs it inside a shared browser."""
     answer_root = Path(answer_dir) / agent_name / task_id
     output_root = Path(output_dir)
-    cache_root = Path(cache_dir) / agent_name
-    output_root.mkdir(parents=True, exist_ok=True)
-    cache_root.mkdir(parents=True, exist_ok=True)
-
     if not answer_root.exists():
         log.warning(f"{task_id}: no answers at {answer_root}")
+        return []
+
+    answer_paths = [a.path for a in list_answer_files(answer_root)]
+    ignored = sorted(p.name for p in answer_root.iterdir()
+                     if p.is_file() and p.suffix == ".md" and answer_run(p.name) is None)
+    if ignored:
+        log.warning(f"{task_id}: ignoring files not named answer_<k>.md: {ignored}")
+    if not answer_paths:
+        log.warning(f"{task_id}: no answer_<k>.md files in {answer_root}")
         return []
 
     try:
         eval_fn = load_eval_script(script_path)
         script_sha256 = hashlib.sha256(Path(script_path).read_bytes()).hexdigest()
+        cache_root = Path(cache_dir) / agent_name
+        cache_root.mkdir(parents=True, exist_ok=True)
         cache = CacheFileSys(task_dir=str(cache_root / task_id))
-
-        answer_paths = [a.path for a in list_answer_files(answer_root)]
-        ignored = sorted(p.name for p in answer_root.iterdir()
-                         if p.is_file() and p.suffix == ".md" and answer_run(p.name) is None)
-        if ignored:
-            log.warning(f"{task_id}: ignoring files not named answer_<k>.md: {ignored}")
-        if not answer_paths:
-            log.warning(f"{task_id}: no answer_<k>.md files in {answer_root}")
-            return []
-        log.debug(f"{task_id}: evaluating {len(answer_paths)} answers with {script_path}",
-                  extra={"task_id": task_id, "answers": [p.name for p in answer_paths]})
-
-        outer_semaphore = asyncio.Semaphore(max_concurrent_answers)
-        webpage_semaphore = webpage_semaphore or asyncio.Semaphore(5)
-        llm_semaphore = llm_semaphore or asyncio.Semaphore(30)
-
-        async def _process_answer(ans_path: Path):
-            async with outer_semaphore:
-                answer_name = ans_path.name
-                name = f"{task_id}/{answer_name}"
-                context = {"task_id": task_id, "agent_name": agent_name, "answer_name": answer_name}
-
-                # The answer folder keeps a copy of the answer (and its metadata) next to
-                # its results, so that metrics can be computed from the results folder alone.
-                answer_folder = output_root / agent_name / task_id / results.answer_base(answer_name)
-                try:
-                    res = await _reuse_or_evaluate(ans_path, answer_folder, name, context)
-                except Exception as exc:  # also a failure to prepare the answer folder: this answer only
-                    log.error(f"{name}: not scored: evaluating it raised {type(exc).__name__}: {exc}",
-                              exc_info=exc, extra=context)
-                    return exc
-                if isinstance(res, dict):
-                    log.info(f"{name}: {float(res['final_score']):.3f}",
-                             extra={**context, "final_score": res.get("final_score")})
-                else:
-                    reason = (str(res).splitlines() or [""])[0][:300]
-                    log.error(f"{name}: not scored ({type(res).__name__}: {reason}); "
-                              f"see its log in {answer_folder / 'logs'}", extra={**context, "reason": str(res)})
-                return res
-
-        async def _reuse_or_evaluate(ans_path: Path, answer_folder: Path, name: str, context: dict):
-            """The answer's reusable latest result, else the outcome of evaluating it (a result or an exception)."""
-            answer_folder.mkdir(parents=True, exist_ok=True)
-
-            def copy_answer() -> None:
-                for src in (ans_path, metadata_path(ans_path)):
-                    if src.exists():
-                        shutil.copyfile(src, answer_folder / src.name)
-                    else:  # a deleted metadata file must not live on in its copy
-                        (answer_folder / src.name).unlink(missing_ok=True)
-
-            # Reuse the latest result if it scored this answer with this judge, script, and settings
-            result_dir = answer_folder / "results"
-            latest = results.latest_result_file(result_dir)
-            if latest and not overwrite:
-                result, reason = _reusable_result(latest, ans_path, client, script_sha256)
-                if result is not None:
-                    copy_answer()
-                    log.debug(f"{name}: {float(result['final_score']):.3f} (earlier result reused)",
-                              extra={**context, "final_score": result.get("final_score"),
-                                     "result_file": str(latest)})
-                    return result
-                log.debug(f"{name}: evaluating again, since {reason}", extra=context)
-
-            # Earlier results move aside first, so that a failed evaluation leaves
-            # the answer without a result instead of an outdated one.
-            results.supersede_results(result_dir)
-            copy_answer()
-            return await _eval_one_answer(
-                eval_fn,
-                client,
-                task_id,
-                agent_name,
-                ans_path,
-                cache,
-                webpage_semaphore,
-                llm_semaphore,
-                output_root,
-                script_sha256,
-            )
-
-        tasks = [asyncio.create_task(_process_answer(p)) for p in answer_paths]
-        bar = progress if progress is not None else tqdm(total=len(tasks), desc=task_id, unit="answer")
-        ok_results: List[Dict] = []
-        try:
-            for coro in asyncio.as_completed(tasks):
-                res = await coro
-                if isinstance(res, dict):
-                    ok_results.append(res)
-                bar.update(1)
-        finally:
-            if progress is None:
-                bar.close()
-
-        log.debug(f"{task_id}: {len(ok_results)} of {len(answer_paths)} answers scored",
-                  extra={"task_id": task_id, "scored": len(ok_results), "answers": len(answer_paths)})
-        return ok_results
-
-    except Exception as e:
-        log.error(f"{task_id}: evaluating the task failed: {type(e).__name__}: {e}", exc_info=e,
-                  extra={"task_id": task_id})
+    except Exception as exc:
+        log.error(f"{task_id}: its eval script or page cache cannot be loaded: {type(exc).__name__}: {exc}",
+                  exc_info=exc, extra={"task_id": task_id})
         raise
+
+    answer_slots = answer_slots or asyncio.Semaphore(DEFAULT_MAX_CONCURRENT_ANSWERS)
+    webpage_semaphore = webpage_semaphore or asyncio.Semaphore(5)
+
+    async def process(answer_path: Path) -> Union[Dict, Exception]:
+        """Score one answer; returns its result, or the exception that left it unscored."""
+        name = f"{task_id}/{answer_path.name}"
+        context = {"task_id": task_id, "agent_name": agent_name, "answer_name": answer_path.name}
+        # The answer folder keeps a copy of the answer (and its metadata) next to
+        # its results, so that metrics can be computed from the results folder alone.
+        answer_folder = output_root / agent_name / task_id / results.answer_base(answer_path.name)
+        async with answer_slots:
+            try:
+                result = await reuse_or_evaluate(answer_path, answer_folder, name, context)
+            except Exception as exc:  # also a failure to prepare the answer folder: this answer only
+                log.error(f"{name}: not scored: evaluating it raised {type(exc).__name__}: {exc}",
+                          exc_info=exc, extra=context)
+                return exc
+        if isinstance(result, dict):
+            log.info(f"{name}: {float(result['final_score']):.3f}",
+                     extra={**context, "final_score": result.get("final_score")})
+        else:
+            reason = (str(result).splitlines() or [""])[0][:300]
+            log.error(f"{name}: not scored ({type(result).__name__}: {reason}); "
+                      f"see its log in {answer_folder / 'logs'}", extra={**context, "reason": str(result)})
+        return result
+
+    async def reuse_or_evaluate(answer_path: Path, answer_folder: Path, name: str,
+                                context: dict) -> Union[Dict, Exception]:
+        """The answer's reusable latest result, else the outcome of evaluating it (a result or an exception)."""
+        answer_folder.mkdir(parents=True, exist_ok=True)
+
+        def copy_answer() -> None:
+            for src in (answer_path, metadata_path(answer_path)):
+                if src.exists():
+                    shutil.copyfile(src, answer_folder / src.name)
+                else:  # a deleted metadata file must not live on in its copy
+                    (answer_folder / src.name).unlink(missing_ok=True)
+
+        result_dir = answer_folder / "results"
+        latest = results.latest_result_file(result_dir)
+        if latest and not overwrite:
+            result, reason = _reusable_result(latest, answer_path, client, script_sha256)
+            if result is not None:
+                copy_answer()
+                log.debug(f"{name}: {float(result['final_score']):.3f} (earlier result reused)",
+                          extra={**context, "final_score": result.get("final_score"), "result_file": str(latest)})
+                return result
+            log.debug(f"{name}: evaluating again, since {reason}", extra=context)
+
+        # Earlier results move aside first, so that a failed evaluation leaves
+        # the answer without a result instead of an outdated one.
+        results.supersede_results(result_dir)
+        copy_answer()
+        return await _eval_one_answer(eval_fn, client, task_id, agent_name, answer_path, cache,
+                                      webpage_semaphore, output_root, script_sha256)
+
+    async def process_and_advance(answer_path: Path) -> Union[Dict, Exception]:
+        result = await process(answer_path)
+        bar.update(1)
+        return result
+
+    bar = progress if progress is not None else tqdm(total=len(answer_paths), desc=task_id, unit="answer")
+    try:
+        async with browser_for_run():
+            outcomes = await asyncio.gather(*(process_and_advance(path) for path in answer_paths))
+    finally:
+        if progress is None:
+            bar.close()
+    scored = [outcome for outcome in outcomes if isinstance(outcome, dict)]
+    log.debug(f"{task_id}: {len(scored)} of {len(answer_paths)} answers scored",
+              extra={"task_id": task_id, "scored": len(scored), "answers": len(answer_paths)})
+    return scored
 
 
 async def evaluate_tasks(
@@ -466,56 +377,34 @@ async def evaluate_tasks(
         cache_dir: Union[str, Path],
         output_dir: Union[str, Path],
         overwrite: bool = False,
-        max_concurrent_tasks: int = 3,
-        max_concurrent_answers: int = 3,
-        webpage_semaphore: Optional[asyncio.Semaphore] = None,
-        llm_semaphore: Optional[asyncio.Semaphore] = None,
+        max_concurrent_answers: int = DEFAULT_MAX_CONCURRENT_ANSWERS,
+        max_live_pages: int = 5,
 ) -> Dict[str, List[Dict]]:
-    """Evaluate the answers of several tasks with :func:`evaluate_task`, ``max_concurrent_tasks`` at a time.
+    """Evaluate the answers of several tasks with :func:`evaluate_task`, ``max_concurrent_answers`` at a time.
 
-    ``scripts`` maps each task ID to its eval script.  The semaphores are shared
-    by all tasks.  Returns, in the order of ``scripts``, each task's results as
+    ``scripts`` maps each task ID to its eval script.  Answers are started in
+    the order of ``scripts``, so that the answers of one task, which often cite
+    the same pages, are evaluated around the same time and share the judge's
+    prompt cache.  Returns, in the same order, each task's results as
     :func:`evaluate_task` returns them; a task whose evaluation raised is logged
-    and maps to an empty list.  All tasks share one browser for live captures,
-    as :func:`evaluate_task` describes, and one progress bar over their answers.
+    and maps to an empty list.  All tasks share one browser, which captures at
+    most ``max_live_pages`` pages at once, and one progress bar over their
+    answers.
     """
-    task_semaphore = asyncio.Semaphore(max_concurrent_tasks)
-    webpage_semaphore = webpage_semaphore or asyncio.Semaphore(5)
-    llm_semaphore = llm_semaphore or asyncio.Semaphore(30)
-
+    answer_slots = asyncio.Semaphore(max_concurrent_answers)
+    webpage_semaphore = asyncio.Semaphore(max_live_pages)
     counts = {task_id: len(list_answer_files(Path(answer_dir) / agent_name / task_id)) for task_id in scripts}
 
-    async def evaluate_one(task_id: str, bar: tqdm):
-        async with task_semaphore:
-            task_bar = _CountingProgress(bar)
-            try:
-                return task_id, await evaluate_task(
-                    client=client, task_id=task_id, agent_name=agent_name, answer_dir=answer_dir,
-                    cache_dir=cache_dir, output_dir=output_dir, script_path=scripts[task_id],
-                    overwrite=overwrite, max_concurrent_answers=max_concurrent_answers,
-                    webpage_semaphore=webpage_semaphore, llm_semaphore=llm_semaphore, progress=task_bar,
-                )
-            except Exception:
-                bar.update(max(counts[task_id] - task_bar.n, 0))  # the answers it did not get to
-                return task_id, []  # evaluate_task logged why
+    async def evaluate_one(task_id: str) -> List[Dict]:
+        try:
+            return await evaluate_task(
+                client=client, task_id=task_id, agent_name=agent_name, answer_dir=answer_dir,
+                cache_dir=cache_dir, output_dir=output_dir, script_path=scripts[task_id], overwrite=overwrite,
+                answer_slots=answer_slots, webpage_semaphore=webpage_semaphore, progress=bar)
+        except Exception:  # evaluate_task logged why its script or cache could not be loaded
+            bar.update(counts[task_id])
+            return []
 
-    results: Dict[str, List[Dict]] = {}
-    async with browser_for_run():
+    async with browser_for_run(max_live_pages):
         with tqdm(total=sum(counts.values()), desc="Evaluating", unit="answer") as bar:
-            for coro in asyncio.as_completed([evaluate_one(task_id, bar) for task_id in scripts]):
-                task_id, task_results = await coro
-                results[task_id] = task_results
-    return {task_id: results[task_id] for task_id in scripts}
-
-
-class _CountingProgress:
-    """Advances a shared progress bar and counts the steps one task made on it."""
-
-    def __init__(self, bar: tqdm):
-        self.bar = bar
-        self.n = 0
-
-    def update(self, n: int = 1) -> None:
-        self.n += n
-        self.bar.update(n)
-
+            return dict(zip(scripts, await asyncio.gather(*(evaluate_one(task_id) for task_id in scripts))))
