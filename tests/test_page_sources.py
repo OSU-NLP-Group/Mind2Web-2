@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import json
 import logging
 
 import pymupdf
@@ -221,15 +220,14 @@ def test_crawler_retries_failures_of_the_run_once_but_not_refusals(tmp_path):
         (answer_dir / "answer_1.md").write_text("\n".join(urls))
         [report] = asyncio.run(cache_answers(
             "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache",
-            browser=ScriptedBrowser(), extractor=None, logger=LOGGER, show_progress=False))
+            browser=ScriptedBrowser(), logger=LOGGER, show_progress=False))
 
     cache = CacheFileSys(str(tmp_path / "cache" / "agent" / "task"))
     assert [cache.has(url) for url in urls] == ["web", None, "web"]
     assert cache.failure(urls[1])["attempts"] == 1
     assert calls == {urls[0]: 2, urls[1]: 1, urls[2]: 1}
     assert (report.urls, dict(report.outcomes)) == (3, {"stored": 2, "blocked": 1})
-    meta = json.loads((tmp_path / "cache" / "agent" / "task.json").read_text())
-    assert meta["failed_urls"] == {urls[1]: "blocked: HTTP 403"}
+    assert cache.failure(urls[1])["reason"] == "blocked: HTTP 403"
 
 
 # ------------------------------------------------------------------ evaluation and crawler

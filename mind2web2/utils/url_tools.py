@@ -4,13 +4,7 @@ from typing import List, Optional
 from urllib.parse import urldefrag, unquote, urlparse, parse_qs, urlencode, urlunparse
 
 import validators
-from pydantic import BaseModel
 
-class URLs(BaseModel):
-    urls: List[str]
-
-def _is_valid_url(u: str) -> bool:
-    return validators.url(u) is True
 
 def remove_utm_parameters(url: str) -> str:
     """Remove all UTM tracking parameters from URL."""
@@ -114,7 +108,11 @@ _URL_CHAR = (
     r"|[^\s<>\"`{}\\^\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65"
     r"\u201c\u201d\u00ab\u00bb\u2026])"
 )
-_URL_START = r"(?:https?://|(?<![\w/.@-])www\.)"
+# A URL without a scheme or "www." counts only with a path, and only if its host
+# ends in a known top-level domain (checked after matching), so that domain and
+# file names in prose, such as "gol.gg" or "Node.js/Express", are left alone.
+_BARE_HOST = r"(?<![A-Za-z0-9_\u00c0-\u024f/.@:%-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/"
+_URL_START = rf"(?:https?://|(?<![\w/.@-])www\.|{_BARE_HOST})"
 _URL_RE = re.compile(rf"{_URL_START}{_URL_CHAR}+", re.IGNORECASE)
 _URL_START_RE = re.compile(_URL_START, re.IGNORECASE)
 _MARKDOWN_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
@@ -196,13 +194,23 @@ def _trim_url(url: str, preceding: str) -> str:
 
 
 def _clean_url(raw: str, preceding: str) -> str:
-    """``raw`` with Markdown escapes removed and trimmed (:func:`_trim_url`); a ``www.`` URL gets ``https://``."""
+    """``raw`` with Markdown escapes removed and trimmed (:func:`_trim_url`); without a scheme, it gets ``https://``."""
     url = _trim_url(_MARKDOWN_ESCAPE_RE.sub(r"\1", raw), preceding)
-    return "https://" + url if url.lower().startswith("www.") else url
+    return url if url.lower().startswith(("http://", "https://")) else "https://" + url
+
+
+def _is_display_text(raw: str, following: str) -> bool:
+    """Whether a URL without a scheme only displays a link: a Markdown link's text, or a URL cut short with an ellipsis."""
+    return raw.endswith("...") or following.startswith(("](", "\u2026"))
 
 
 def regex_find_urls(text: str) -> List[str]:
-    """Every ``http(s)://`` and ``www.`` URL in ``text`` (Markdown or plain), in order of first appearance.
+    """Every URL in ``text`` (Markdown or plain), in order of first appearance.
+
+    Finds ``http(s)://`` and ``www.`` URLs, and URLs that begin with their host
+    if they have a path (``example.com/page``); the latter two get an
+    ``https://`` scheme.  A URL split across lines is found only up to the line
+    break.
 
     Handles Markdown links and autolinks, parentheses inside URLs (kept when
     balanced, as in Wikipedia titles), ``[`` and ``|`` in the query
@@ -212,18 +220,20 @@ def regex_find_urls(text: str) -> List[str]:
     cut before its first ``[`` or ``|`` outside the query, where such a
     character is text after the URL, as in a footnote marker (``page[1]``) or
     a table cell border (``page|text``); the text after the cut is searched
-    for further URLs.  ``www.`` URLs get an ``https://`` scheme.  Only URLs
-    that ``validators.url`` accepts are returned.
+    for further URLs.  Only URLs that ``validators.url`` accepts are returned.
     """
     urls: List[str] = []
     pos = 0
     while (match := _URL_RE.search(text, pos)) is not None:
         preceding = text[max(match.start() - 2, 0):match.start()]
         raw = _cut_url(match.group())
+        bare = not raw.lower().startswith(("http://", "https://", "www."))
         url = _clean_url(raw, preceding)
-        if not _is_valid_url(url) and (shorter := _cut_before_bracket_or_pipe(raw)) is not None:
+        if not validators.url(url) and (shorter := _cut_before_bracket_or_pipe(raw)) is not None:
             raw, url = shorter, _clean_url(shorter, preceding)
         pos = match.start() + max(len(raw), 1)  # a cut match is scanned again from the cut
-        if _is_valid_url(url):
+        if bare and _is_display_text(raw, text[pos:pos + 2]):
+            continue
+        if validators.url(url, consider_tld=bare):
             urls.append(url)
     return list(dict.fromkeys(urls))

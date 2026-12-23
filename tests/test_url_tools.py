@@ -51,6 +51,15 @@ from mind2web2.utils.url_tools import normalize_url_keep_case, normalize_url_sim
     (r"[w](https://en.wikipedia.org/wiki/Foo_\(bar\))", ["https://en.wikipedia.org/wiki/Foo_(bar)"]),
     ("_https://example.com/ital_, ~~https://example.com/strike~~ and https://example.com/a_",
      ["https://example.com/ital", "https://example.com/strike", "https://example.com/a_"]),
+    # Without a scheme, a URL needs a path and a known top-level domain.
+    ("Source: overleaf.com/gallery/tagged/cv. Also (bbc.co.uk:8080/news?id=1)",
+     ["https://overleaf.com/gallery/tagged/cv", "https://bbc.co.uk:8080/news?id=1"]),
+    ("参见example.com/a，以及 example.com/b。", ["https://example.com/a", "https://example.com/b"]),
+    ("According to gol.gg, photo.jpg/x, Node.js/Express, and/or, 1.5/2.0, U.S./Canada", []),
+    ("me@example.com/x, src/example.com/x, and münchen.de/x", []),
+    # The text of a link, or a URL cut short, is not the URL.
+    ("[example.com/a](https://example.com/a?id=1)", ["https://example.com/a?id=1"]),
+    ("example.com/2025/... and example.com/2025/…", []),
 ])
 def test_regex_find_urls(text, expected):
     assert regex_find_urls(text) == expected

@@ -2,40 +2,16 @@
 
 A crawl has two stages for each task:
 
-1. **URL discovery.** Every ``answer_<k>.md`` of the task is scanned with the
-   regular expression of :func:`~mind2web2.utils.url_tools.regex_find_urls` and,
-   optionally, with LLMs (:class:`LLMUrlExtractor`), which also recover URLs
-   written without a scheme or split across lines.  The spellings that the
-   task's answers use for one page are grouped (:func:`group_url_variants`):
-   spellings that differ only in scheme, ``www.``, a trailing slash, the
-   fragment, UTM parameters, or percent-encoding.  Spellings that differ in
-   letter case are never grouped, since a server may serve different pages for
-   them, and a spelling with an encoded ``#`` or ``%`` (``?q=C%23``) is grouped
-   only with spellings whose storage keys the cache matches to its own (keys
-   that differ at most in scheme, ``www.``, and UTM parameters), since decoding
-   it can give another page's URL (``?q=C``).  Each group is listed once, under its
-   preferred spelling: one that the regular expression found in any of the
-   answers, then an ``https`` one, then the shortest.  The result is written to ``<cache_root>/<agent>/<task_id>.json``::
+1. **URL discovery.** :func:`cited_pages` finds the URLs in every
+   ``answer_<k>.md`` of the task with a regular expression
+   (:func:`~mind2web2.utils.url_tools.regex_find_urls`) and groups the
+   spellings that the task's answers use for one page: spellings that differ
+   only in scheme, ``www.``, a trailing slash, the fragment, UTM parameters, or
+   percent-encoding (:func:`group_url_variants`).  A URL that the expression
+   misses, such as one split across lines, is captured when the evaluation
+   needs it.
 
-       {"agent_name", "task_id", "total_unique_urls",
-        "all_unique_urls": [url, ...],                 # case-insensitively sorted
-        "urls": {url: [answer file, ...]},             # answers citing any spelling of url; most-cited first
-        "url_variants": {url: [spelling, ...]},        # url's other spellings, in order of preference
-        "answer_digests": {answer file: sha256},       # the answers the URLs came from
-        "url_models": [model, ...],                    # the LLMs that extracted URLs; [] for regex only
-        "url_extraction_complete": bool,               # false if an LLM request failed
-        "url_types": {url: "web" | "pdf"},             # filled in after the crawl
-        "cached_url_count", "failed_urls": {url: reason}}
-
-   ``url_variants`` lists only the URLs that have other spellings.  A later
-   crawl reuses this file instead of extracting again while the task's answer
-   files are the same files with the same content (``answer_digests``), the URL
-   models are the same, the file has ``url_variants``, and the extraction was
-   complete, unless asked to refresh it.  An incomplete list is still written,
-   so that it can be reviewed, and is used for the crawl that wrote it.  A task
-   without answer files has no URLs, and its file is left as it is.
-
-2. **Capture.** Each URL is stored in the task's cache
+2. **Capture.** Each page is stored in the task's cache
    (``<cache_root>/<agent>/<task_id>/``, a :class:`CacheFileSys`): PDFs are
    downloaded, everything else is captured in the browser.  When the capture of
    a URL fails, its other spellings are tried in order, and the first one
@@ -52,28 +28,20 @@ PDF checks and downloads that run outside the browser.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import random
 from collections import Counter
 from dataclasses import dataclass, field
 from logging import Logger
 from pathlib import Path
-from typing import Collection, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from tqdm import tqdm
 
 from .api_tools.tool_pdf import PDFParser, is_pdf
-from .llm_client import DEFAULT_JUDGE_MODEL, LLMClient
-from .prompts.cache_prompts import llm_extraction_prompts
 from .submission import list_answer_files
 from .utils.cache_filesys import CacheFileSys, page_form
 from .utils.page_info_retrieval import BatchBrowserManager, Capture
-from .utils.url_tools import URLs, normalize_url_keep_case, regex_find_urls, remove_utm_parameters
-
-#: Models that :class:`LLMUrlExtractor` asks by default.  Two different models
-#: miss different URLs, so their union has higher recall than either one.
-DEFAULT_URL_MODELS = (DEFAULT_JUDGE_MODEL, "gpt-4.1")
+from .utils.url_tools import regex_find_urls, remove_utm_parameters
 
 #: What :func:`crawl_one_page` can report for a URL.
 OUTCOMES = ("cached", "skipped", "stored", "failed", "blocked", "error")
@@ -83,50 +51,7 @@ OUTCOMES = ("cached", "skipped", "stored", "failed", "blocked", "error")
 # URL discovery                                                               #
 # --------------------------------------------------------------------------- #
 
-class LLMUrlExtractor:
-    """Extracts the URLs of an answer with several LLMs and returns their union.
-
-    A model whose request fails contributes nothing (the failure is logged, and
-    :meth:`extract` reports the extraction as incomplete), so one unavailable
-    model lowers recall without stopping the crawl.  A URL that a model
-    returns but that cannot be parsed, such as one with an unclosed IPv6
-    bracket, is logged and dropped.
-    """
-
-    def __init__(self, client: LLMClient, models: Sequence[str] = DEFAULT_URL_MODELS,
-                 max_concurrent_requests: int = 30):
-        self.client = client
-        self.models = tuple(models)
-        self._semaphore = asyncio.Semaphore(max_concurrent_requests)
-
-    async def extract(self, answer_text: str, logger: Logger) -> Tuple[List[str], bool]:
-        """The union of the URLs the models found, and whether every model's request succeeded."""
-        results = await asyncio.gather(*(self._extract_with(model, answer_text, logger) for model in self.models))
-        urls = list(dict.fromkeys(url for found in results if found is not None for url in found))
-        return urls, all(found is not None for found in results)
-
-    async def _extract_with(self, model: str, answer_text: str, logger: Logger) -> Optional[List[str]]:
-        """The URLs ``model`` found, or ``None`` if its request failed."""
-        try:
-            async with self._semaphore:
-                result: URLs = await self.client.async_response(
-                    model=model,
-                    messages=[{"role": "system", "content": llm_extraction_prompts},
-                              {"role": "user", "content": answer_text}],
-                    response_format=URLs,
-                )
-            urls = result.urls or []
-        except Exception as exc:
-            logger.warning(f"URL extraction with {model} failed: {exc}")
-            return None
-        unparsable = [url for url in urls if not _parses(url)]
-        if unparsable:
-            logger.warning(f"Dropped {len(unparsable)} URL(s) that {model} returned but that cannot be parsed: "
-                           f"{unparsable}")
-        return [url for url in urls if url not in unparsable]
-
-
-def group_url_variants(urls: Iterable[str], preferred: Collection[str] = ()) -> List[List[str]]:
+def group_url_variants(urls: Iterable[str]) -> List[List[str]]:
     """Group the spellings in ``urls`` that name one page, each group in order of preference.
 
     Two spellings name one page when
@@ -137,119 +62,24 @@ def group_url_variants(urls: Iterable[str], preferred: Collection[str] = ()) -> 
     for them, and a spelling with an encoded ``#`` or ``%`` (``?q=C%23``) is
     grouped only with spellings whose storage keys the cache matches to its
     own (keys that differ at most in scheme, ``www.``, and UTM parameters),
-    since decoding it can give another page's URL (``?q=C``).  Within a group, spellings in ``preferred`` come first, then
-    ``https`` spellings, then the shortest, then the alphabetically first.
-    Groups are returned in order of their first spelling in ``urls``, and a
-    spelling given several times appears once.  A spelling that cannot be
+    since decoding it can give another page's URL (``?q=C``).  Within a group,
+    ``https`` spellings come first, then the shortest, then the alphabetically
+    first.  Groups are returned in order of their first spelling in ``urls``,
+    and a spelling given several times appears once.  A spelling that cannot be
     parsed forms a group of its own.
     """
     groups: Dict[str, List[str]] = {}
     for url in dict.fromkeys(urls):
         groups.setdefault(page_form(url), []).append(url)
-    return [sorted(group, key=lambda u: (u not in preferred, not u.startswith("https://"), len(u), u.lower()))
-            for group in groups.values()]
+    return [sorted(group, key=lambda u: (not u.startswith("https://"), len(u), u.lower())) for group in groups.values()]
 
 
-async def extract_answer_urls(answer_text: str, extractor: Optional[LLMUrlExtractor],
-                              logger: Logger) -> Tuple[List[str], List[str], bool]:
-    """The URLs that the regular expression finds in one answer, those the LLMs find, and whether every LLM answered."""
-    found_by_llm, complete = await extractor.extract(answer_text, logger) if extractor is not None else ([], True)
-    return regex_find_urls(answer_text), found_by_llm, complete
-
-
-def _sorted_ci(items: Iterable[str]) -> List[str]:
-    return sorted(items, key=str.lower)
-
-
-@dataclass
-class TaskUrls:
-    """The URLs of one task's answers, as :func:`discover_task_urls` returns them."""
-
-    urls: Dict[str, List[str]]  # each URL to capture -> the other spellings of its page, in order of preference
-    complete: bool = True  # false when a URL-extraction request failed, so URLs may be missing
-
-
-async def discover_task_urls(
-        agent: str,
-        task_id: str,
-        *,
-        answers_root: Path,
-        cache_root: Path,
-        extractor: Optional[LLMUrlExtractor],
-        logger: Logger,
-        refresh: bool = False,
-) -> TaskUrls:
-    """Return the task's URLs, from its metadata file or by extracting them from its answers.
-
-    Each URL comes with the other spellings of its page that the answers use
-    (see :func:`group_url_variants`).  The metadata file is reused when it was
-    written for the answer files the task has now, with the same content, by
-    the same URL models (none when ``extractor`` is ``None``), lists the other
-    spellings of its URLs (``url_variants``), and no LLM request failed while
-    writing it.  Otherwise (or when the file is missing or unreadable, or with
-    ``refresh``), the answers are scanned again and the file is rewritten.  A
-    task without answer files has no URLs, and its file is not touched.  See
-    the module docstring for the file's layout.
-    """
-    meta_path = cache_root / agent / f"{task_id}.json"
+def cited_pages(answers_root: Path, agent: str, task_id: str) -> Dict[str, List[str]]:
+    """The pages that a task's answers cite: the preferred URL of each, with its other spellings in order of preference."""
     answers = list_answer_files(answers_root / agent / task_id)
-    if not answers:
-        return TaskUrls({})
-    texts = [a.path.read_text(encoding="utf-8") for a in answers]
-    digests = {a.path.name: hashlib.sha256(text.encode("utf-8")).hexdigest() for a, text in zip(answers, texts)}
-    url_models = list(extractor.models) if extractor is not None else []
-    if meta_path.exists() and not refresh:
-        try:
-            meta = json.loads(meta_path.read_text("utf-8"))
-        except ValueError:
-            meta = {}
-        if not isinstance(meta, dict):
-            meta = {}
-        if meta.get("answer_digests") != digests:
-            reason = "does not match the current answers"
-        elif meta.get("url_models") != url_models:
-            reason = f"lists the URLs found by {meta.get('url_models')}, not {url_models}"
-        elif meta.get("url_extraction_complete") is not True:
-            reason = "is incomplete: a URL-extraction request failed when it was written"
-        elif not isinstance(meta.get("url_variants"), dict):
-            reason = "does not list the other spellings of its URLs"
-        else:
-            variants = meta["url_variants"]
-            return TaskUrls({url: list(variants.get(url, [])) for url in meta["all_unique_urls"]})
-        logger.info(f"[{agent}/{task_id}] {meta_path.name} {reason}; extracting the URLs again")
-
-    extracted = await asyncio.gather(*(extract_answer_urls(text, extractor, logger) for text in texts))
-    complete = all(ok for _, _, ok in extracted)
-    cited_by: Dict[str, set] = {}
-    found_by_regex: set = set()
-    for answer, (by_regex, by_llm, _) in zip(answers, extracted):
-        found_by_regex.update(by_regex)
-        for url in by_regex + by_llm:
-            cited_by.setdefault(url, set()).add(answer.path.name)
-    # Answers may spell one page differently: list it once, under its preferred spelling across the answers.
-    groups = {group[0]: group for group in group_url_variants(cited_by, preferred=found_by_regex)}
-    files = {url: set().union(*(cited_by[spelling] for spelling in group)) for url, group in groups.items()}
-
-    by_citations = sorted(files.items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))
-    all_urls = _sorted_ci(groups)
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps({
-        "agent_name": agent,
-        "task_id": task_id,
-        "total_unique_urls": len(all_urls),
-        "all_unique_urls": all_urls,
-        "urls": {url: _sorted_ci(answer_files) for url, answer_files in by_citations},
-        "url_variants": {url: groups[url][1:] for url in all_urls if len(groups[url]) > 1},
-        "answer_digests": digests,
-        "url_models": url_models,
-        "url_extraction_complete": complete,
-        "url_types": {},
-    }, ensure_ascii=False, indent=2), "utf-8")
-    logger.info(f"[{agent}/{task_id}] {len(all_urls)} URLs in {len(answers)} answers -> {meta_path}")
-    if not complete:
-        logger.warning(f"[{agent}/{task_id}] Some URL-extraction requests failed, so URLs may be missing; "
-                       f"the next crawl extracts the URLs again")
-    return TaskUrls({url: groups[url][1:] for url in all_urls}, complete)
+    texts = [answer.path.read_text(encoding="utf-8") for answer in answers]
+    groups = group_url_variants(url for text in texts for url in regex_find_urls(text))
+    return {preferred: others for preferred, *others in groups}
 
 
 # --------------------------------------------------------------------------- #
@@ -333,26 +163,14 @@ async def _store_page(url: str, cache: CacheFileSys, pdf_parser: PDFParser,
     return capture
 
 
-def _parses(url: str) -> bool:
-    """Whether :func:`~mind2web2.utils.url_tools.normalize_url_keep_case` can parse ``url``."""
-    try:
-        normalize_url_keep_case(url)
-        return True
-    except ValueError:
-        return False
-
-
 @dataclass
 class TaskCrawl:
-    """What a crawl did with one task: its URL count, how many URLs ended in each outcome, and what went wrong."""
+    """What a crawl did with one task: how many pages its answers cite, and how many URLs ended in each outcome."""
 
     task_id: str
     urls: int = 0
     outcomes: Counter = field(default_factory=Counter)
-    url_extraction_complete: bool = True  # false when a URL-extraction request failed, so URLs may be missing
-    #: Set when URL discovery raised, the task's cache could not be opened, or the
-    #: crawl results could not be written to the task's metadata file.
-    error: Optional[str] = None
+    error: Optional[str] = None  # why the task was not crawled: its answers or its cache could not be read
 
 
 async def cache_answers(
@@ -362,14 +180,12 @@ async def cache_answers(
         answers_root: Path,
         cache_root: Path,
         browser: BatchBrowserManager,
-        extractor: Optional[LLMUrlExtractor],
         logger: Logger,
         retry_failed: bool = False,
-        refresh_urls: bool = False,
         show_progress: bool = True,
         max_concurrent_urls: int = 16,
 ) -> List[TaskCrawl]:
-    """Discover and capture the URLs of ``task_ids`` for ``agent``, all through ``browser``.
+    """Capture the pages that ``agent``'s answers to ``task_ids`` cite, all through ``browser``.
 
     URLs of every task are queued together and processed ``max_concurrent_urls``
     at a time, which bounds the PDF checks and downloads; the browser's page
@@ -377,42 +193,34 @@ async def cache_answers(
     exceed it to keep the browser busy.  After the pass over all URLs, the URLs
     that failed in this crawl for a reason other than a refusal are retried
     once: such failures are often transient (a slow, overloaded, or
-    rate-limiting site), while a refusal needs a person with a browser.  Finally each task's metadata file
-    gains the content type of every cached URL and the reason of every failure.
+    rate-limiting site), while a refusal needs a person with a browser.
 
-    With ``retry_failed``, the failure records of each task's cache whose URLs
-    are not in the task's URL list are crawled too, also for a task whose
-    answers cite no URL: evaluation records them for the URLs it captures
-    live, and they would otherwise stay for good.
+    With ``retry_failed``, the failure records of each task's cache are crawled
+    too, also those whose URLs the answers do not contain in a form that
+    :func:`cited_pages` finds: evaluation records failures for the URLs it
+    captures live.
 
-    A task whose URL discovery raises, whose cache cannot be opened (an
-    unreadable ``index.json``, ``failures.json``, or ``redirects.json``), or whose metadata file
-    cannot be updated after the crawl gets an ``error`` in its report; the
-    other tasks are crawled as usual.
+    A task whose answers cannot be read or whose cache cannot be opened (an
+    unreadable ``index.json``, ``failures.json``, or ``redirects.json``) gets an
+    ``error`` in its report; the other tasks are crawled as usual.
     """
     reports = {task_id: TaskCrawl(task_id) for task_id in task_ids}
     caches: Dict[str, CacheFileSys] = {}
-
-    async def discover(task_id: str) -> Tuple[str, Dict[str, List[str]]]:
-        report = reports[task_id]
+    pages: Dict[str, Dict[str, List[str]]] = {}
+    for task_id in task_ids:
+        cache_dir = cache_root / agent / task_id
         try:
-            found = await discover_task_urls(agent, task_id, answers_root=answers_root, cache_root=cache_root,
-                                             extractor=extractor, logger=logger, refresh=refresh_urls)
+            cited = cited_pages(answers_root, agent, task_id)
+            if cited or (retry_failed and cache_dir.is_dir()):
+                caches[task_id] = CacheFileSys(str(cache_dir))
         except Exception as exc:
-            logger.error(f"[{agent}/{task_id}] URL discovery failed", exc_info=True)
-            report.error = f"URL discovery failed: {type(exc).__name__}: {exc}"
-            return task_id, {}
-        report.urls, report.url_extraction_complete = len(found.urls), found.complete
-        if found.urls or (retry_failed and (cache_root / agent / task_id).is_dir()):
-            try:
-                caches[task_id] = CacheFileSys(str(cache_root / agent / task_id))
-            except Exception as exc:  # CacheIndexError when one of the task's JSON files cannot be read
-                logger.error(f"[{agent}/{task_id}] Cannot open the cache", exc_info=True)
-                report.error = f"Cannot open the cache: {exc}"
-                return task_id, {}
-        return task_id, found.urls
+            logger.error(f"[{agent}/{task_id}] Not crawled", exc_info=True)
+            reports[task_id].error = f"Not crawled: {type(exc).__name__}: {exc}"
+            continue
+        logger.info(f"[{agent}/{task_id}] The answers cite {len(cited)} pages")
+        reports[task_id].urls = len(cited)
+        pages[task_id] = cited
 
-    task_urls = dict(await asyncio.gather(*(discover(task_id) for task_id in task_ids)))
     pdf_parser = PDFParser()
     outcomes: Dict[Tuple[str, str], str] = {}
     url_slots = asyncio.Semaphore(max_concurrent_urls)
@@ -423,23 +231,19 @@ async def cache_answers(
                 task_id, url = job
                 async with url_slots:
                     outcomes[job] = await crawl_one_page(url, caches[task_id], pdf_parser, browser, logger,
-                                                         retry_failed=retry,
-                                                         variants=task_urls[task_id].get(url, ()))
+                                                         retry_failed=retry, variants=pages[task_id].get(url, ()))
                 bar.update(1)
 
             await asyncio.gather(*(crawl(job) for job in jobs))
 
-    jobs = [(t, url) for t, urls in task_urls.items() for url in urls]
+    jobs = [(task_id, url) for task_id, cited in pages.items() for url in cited]
     if retry_failed:
-        for task_id, urls in task_urls.items():
-            if task_id not in caches:
-                continue
-            listed = {page_form(url) for url in urls}
-            unlisted = [url for url in caches[task_id].failures(ignore_case=False) if page_form(url) not in listed]
-            if unlisted:
-                logger.info(f"[{agent}/{task_id}] Also retrying {len(unlisted)} failed URLs "
-                            f"that are not in the task's URL list")
-                jobs += [(task_id, url) for url in unlisted]
+        for task_id, cache in caches.items():
+            cited = {page_form(url) for url in pages[task_id]}
+            others = [url for url in cache.failures(ignore_case=False) if page_form(url) not in cited]
+            if others:
+                logger.info(f"[{agent}/{task_id}] Also retrying {len(others)} failed URLs that evaluation recorded")
+                jobs += [(task_id, url) for url in others]
     await crawl_all(jobs, retry_failed, "Crawling")
     transient = [job for job, outcome in outcomes.items() if outcome == "failed"]
     if transient:
@@ -448,35 +252,4 @@ async def cache_answers(
 
     for (task_id, _), outcome in outcomes.items():
         reports[task_id].outcomes[outcome] += 1
-    for task_id, urls in task_urls.items():
-        if not urls:
-            continue
-        meta_path = cache_root / agent / f"{task_id}.json"
-        try:
-            _record_crawl_results(meta_path, caches[task_id], urls, logger)
-        except Exception as exc:
-            logger.error(f"[{agent}/{task_id}] Cannot record the crawl results in {meta_path}", exc_info=True)
-            reports[task_id].error = (f"Cannot record the crawl results in {meta_path.name}: "
-                                      f"{type(exc).__name__}: {exc}")
     return [reports[task_id] for task_id in task_ids]
-
-
-def _record_crawl_results(meta_path: Path, cache: CacheFileSys, urls: Collection[str], logger: Logger) -> None:
-    """Add the content type of each cached URL and the reason of each failed one to the metadata file.
-
-    A URL counts as cached, or as failed, as in :func:`crawl_one_page`.
-    """
-    url_types: Dict[str, str] = {}
-    failed_urls: Dict[str, str] = {}
-    for url in urls:
-        stored = cache.lookup(url, ignore_case=False)
-        if stored is not None:
-            url_types[url] = cache.has(stored)
-        elif (failure := cache.failure(url, ignore_case=False)) is not None:
-            failed_urls[url] = failure["reason"]
-    meta = json.loads(meta_path.read_text("utf-8"))
-    meta.update({"url_types": url_types, "cached_url_count": len(url_types), "failed_urls": failed_urls})
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), "utf-8")
-    if failed_urls:
-        logger.warning(f"{len(failed_urls)} of {len(urls)} URLs in {meta_path.stem} could not be captured; "
-                       f"see failures.json in {cache.task_dir}")

@@ -24,8 +24,7 @@ mind2web2/                   # Core Python package
 ├── cli/                     # The `mind2web2` command (validate, cache, evaluate, metrics, report)
 ├── api_tools/               # External API integrations (arXiv, Google Maps, PDF)
 ├── llm_client/              # Judge LLM client (OpenAI, Azure OpenAI, OpenAI-compatible servers)
-├── utils/                   # Shared utilities (caching, logging, browser, URLs)
-└── prompts/                 # Prompt templates for LLM extraction
+└── utils/                   # Shared utilities (caching, logging, browser, URLs)
 
 answers/                     # Agent answer files (markdown), organized by agent/task
 eval_scripts/dev_set/        # Eval scripts of the public dev set (all scripts: Hugging Face dataset)
@@ -83,7 +82,7 @@ export OPENAI_API_KEY="..."     # Required for evaluation
 
 ```bash
 uv run mind2web2 validate example                  # check the answers layout
-uv run mind2web2 cache example --no-llm            # cache the cited pages (regex URL extraction only)
+uv run mind2web2 cache example                     # cache the cited pages (no API key needed)
 uv run mind2web2 evaluate example                  # the tasks with answers and dev-set scripts
 uv run mind2web2 evaluate example --task yu_lineage
 uv run mind2web2 metrics example --task-list <split.csv> --num-runs 3
