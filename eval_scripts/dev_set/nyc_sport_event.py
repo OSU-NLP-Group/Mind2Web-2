@@ -3,6 +3,8 @@ import logging
 import os
 import datetime
 from typing import Optional, List, Dict, Any
+
+from dateutil.relativedelta import relativedelta
 from pydantic import BaseModel, Field
 
 from mind2web2.utils.cache_filesys import CacheFileSys
@@ -41,7 +43,7 @@ Find two upcoming sports or music events in New York City that are scheduled wit
 # Constants for evaluation
 ORIGIN_ADDRESS = "485 Marin Blvd, Jersey City, NJ"
 CURRENT_DATE = evaluation_now()
-TWO_MONTHS_LATER = CURRENT_DATE + datetime.timedelta(days=60)
+TWO_MONTHS_LATER = CURRENT_DATE + relativedelta(months=2)
 
 
 # --------------------------------------------------------------------------- #
@@ -283,7 +285,7 @@ async def verify_event(
         critical=True
     )
     
-    venue_desc = event.venue.name if event.venue else ""
+    venue_desc = (event.venue.name or "") if event.venue else ""
     if event.venue and event.venue.address:
         venue_desc += f" located at {event.venue.address}"
     
@@ -472,8 +474,8 @@ async def evaluate_answer(
         extraction_name="event_names"
     )
     
-    # Limit to the first 2 event names if more were extracted
-    event_names = event_names_result.names[:2]
+    # Limit to the first 2 event names if more were extracted; an event that is listed again does not count again
+    event_names = list(dict.fromkeys(event_names_result.names))[:2]
     
     # -------- 3. Extract details for each event in groups --------------- #
     events = []

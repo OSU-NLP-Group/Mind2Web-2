@@ -138,6 +138,7 @@ async def verify_single_park(
         claim=prompt_verify_state_park_designation(park_name),
         node=state_park_node,
         sources=park_info.official_url,
+        additional_instruction="The webpage must also belong to the official website of the state or of its park agency (for example in.gov, ohiodnr.gov, or michigan.gov), and not to Wikipedia, a travel website, or a commercial website."
     )
 
     # 3. Verify park address from official website
@@ -292,8 +293,8 @@ async def evaluate_answer(
         extraction_name="park_names_extraction",
     )
 
-    # Get up to 3 park names
-    park_names = park_names_result.park_names[:3] if park_names_result.park_names else []
+    # Get up to 3 park names; a park that is listed again does not count again
+    park_names = list(dict.fromkeys(park_names_result.park_names or []))[:3]
 
     # Add empty placeholders if less than 3 parks
     while len(park_names) < 3:
