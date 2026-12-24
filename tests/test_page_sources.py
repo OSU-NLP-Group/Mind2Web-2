@@ -233,7 +233,8 @@ def test_a_crawl_tries_each_page_that_failed_once_more(tmp_path):
         "agent", ["task"], answers_root=tmp_path / "answers", cache_root=tmp_path / "cache",
         browser=browser, logger=LOGGER, show_progress=False))
 
-    assert browser.urls == [slow, moody, closed, other, slow, moody, closed]
+    first, again = browser.urls[:4], browser.urls[4:]  # each in any order, since pages are captured at the same time
+    assert (sorted(first), sorted(again)) == (sorted([slow, moody, closed, other]), sorted([slow, moody, closed]))
     assert (report.urls, dict(report.outcomes)) == (4, {"stored": 3, "blocked": 1})
     refused = CacheFileSys(tmp_path / "cache" / "agent" / "task").lookup(closed)
     assert (refused.reason, refused.attempts) == ("blocked: HTTP 403", 2)
