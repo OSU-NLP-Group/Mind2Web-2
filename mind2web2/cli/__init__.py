@@ -10,6 +10,7 @@ Usage::
 
     uv run mind2web2 validate <agent_name> --task-list test_set.csv
     uv run mind2web2 cache <agent_name>
+    uv run mind2web2 pages list <agent_name>
     uv run mind2web2 evaluate <agent_name>
     uv run mind2web2 metrics <agent_name>
     uv run mind2web2 report <agent_name>
@@ -18,9 +19,9 @@ from __future__ import annotations
 
 import argparse
 
-from . import cache, evaluate, metrics, report, validate
+from . import cache, evaluate, metrics, pages, report, validate
 
-COMMANDS = (validate, cache, evaluate, metrics, report)
+COMMANDS = (validate, cache, pages, evaluate, metrics, report)
 
 
 def build_parser() -> argparse.ArgumentParser:

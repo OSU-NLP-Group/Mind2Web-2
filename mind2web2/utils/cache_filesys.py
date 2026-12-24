@@ -114,7 +114,7 @@ class CacheFileSys:
         entry = index.entries.get(key)
         for page in (entry, index.redirected.get(key)):
             if page is not None and page.stored:
-                if all(path.exists() for path in self._paths(page)):
+                if all(path.exists() for path in self.files(page)):
                     return page
                 if self._read() is not index:  # the page has just been captured again
                     return self.lookup(url)
@@ -141,6 +141,10 @@ class CacheFileSys:
     def pdf(self, entry: Entry) -> bytes:
         return self._path(entry, ".pdf").read_bytes()
 
+    def files(self, entry: Entry) -> List[Path]:
+        """The files of a stored page: its text and its screenshot, or the PDF."""
+        return [self._path(entry, extension) for extension in _EXTENSIONS.get(entry.type, ())]
+
     # ------------------------------------------------------------------ changes
 
     def put_web(self, url: str, text: str, *screenshot: bytes, final_url: Optional[str] = None) -> Entry:
@@ -162,7 +166,7 @@ class CacheFileSys:
         with self._changing() as entries:
             key = page_key(url)
             previous = entries.get(key)
-            if previous is not None and previous.stored and all(p.exists() for p in self._paths(previous)):
+            if previous is not None and previous.stored and all(p.exists() for p in self.files(previous)):
                 return previous
             attempts = previous.attempts + 1 if previous is not None else 1
             entries[key] = Entry(url, "failed", time=_now(), reason=reason, blocked=blocked, attempts=attempts)
@@ -214,9 +218,6 @@ class CacheFileSys:
     def _path(self, entry: Entry, extension: str) -> Path:
         return self.task_dir / (entry.file + extension)
 
-    def _paths(self, entry: Entry) -> List[Path]:
-        return [self._path(entry, extension) for extension in _EXTENSIONS.get(entry.type, ())]
-
     def _read(self) -> _Index:
         """The index as it is on disk."""
         try:
@@ -257,8 +258,8 @@ class CacheFileSys:
             index = {key: {name: value for name, value in asdict(entry).items() if value}
                      for key, entry in entries.items()}
             _write(self.index_file, json.dumps(index, indent=2, ensure_ascii=False).encode("utf-8", errors="replace"))
-            kept = {path for entry in entries.values() for path in self._paths(entry)}
-            for path in {path for entry in before.values() for path in self._paths(entry)} - kept:
+            kept = {path for entry in entries.values() for path in self.files(entry)}
+            for path in {path for entry in before.values() for path in self.files(entry)} - kept:
                 path.unlink(missing_ok=True)
 
     @contextmanager

@@ -15,7 +15,7 @@ import sys
 import time
 from dataclasses import dataclass
 from logging import Logger
-from typing import Any, Dict, List, Optional
+from typing import Any, Coroutine, Dict, List, Optional, Tuple
 
 import html2text
 from PIL import Image
@@ -345,43 +345,84 @@ class BatchBrowserManager:
     async def _capture_in(self, context: BrowserContext, url: str, logger: Logger) -> Capture:
         """Open ``url`` in a new page of ``context`` and capture it; the caller closes ``context``."""
         page = await context.new_page()
-        cdp = await context.new_cdp_session(page)
-        document = _Document(page, cdp)
-        await document.watch()
+        tab = Tab(page, await context.new_cdp_session(page))
+        await tab.watch_documents()
+
+        async def capture_page() -> Capture:
+            return await tab.load(url, logger, self.navigation_timeout) or await tab.read()
+        return await tab.page_or_file(capture_page())
+
+
+class Tab:
+    """A page in a browser, opened to capture what one URL shows.
+
+    ``status`` is the HTTP status of the document that it shows: that of the last
+    one received, so the one after redirects and passed bot checks.
+
+    A file, which the browser would show in its PDF viewer or download, is read
+    here instead, whenever the site sends one.  The page is closed once a PDF has
+    been read; after any other file, it stays as it is, as after a download that
+    it started.
+    """
+
+    def __init__(self, page: Page, cdp: CDPSession):
+        self.page = page
+        self.status: Optional[int] = None
+        self._cdp = cdp
+        self._file: Optional[asyncio.Task[Capture]] = None
+
+    async def target(self) -> str:
+        """The browser's ID of the page."""
+        return (await self._cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+
+    async def shown(self) -> Tuple[str, str]:
+        """The title of the page, and the text that it shows now."""
+        return await self.page.title(), await self.page.evaluate("() => document.body?.innerText || ''")
+
+    async def page_or_file(self, page: Coroutine[Any, Any, Capture]) -> Capture:
+        """What ``page``, the steps to capture the page, returns, or the file if the site sends one meanwhile."""
         capture = None
         try:
-            capture = await self._capture_page(page, cdp, document, url, logger)
+            capture = await page
         except PlaywrightError:
-            if document.file is None:
+            if self._file is None:
                 raise
-        if document.file is None:
+        if self._file is None:
             return capture
-        file = await document.file
+        file = await self._file
         return file if file.ok or capture is None or not capture.ok else capture
 
-    async def _capture_page(self, page: Page, cdp: CDPSession, document: _Document, url: str,
-                            logger: Logger) -> Capture:
-        error = None
+    async def load(self, url: str, logger: Logger, navigation_timeout: float) -> Optional[Capture]:
+        """Open ``url`` and wait until it has loaded; returns the failure if nothing came from the site."""
+        page, error = self.page, None
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=self.navigation_timeout * 1000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=navigation_timeout * 1000)
         except PlaywrightTimeoutError:
-            error = f"no response within {self.navigation_timeout:.0f}s"
+            error = f"no response within {navigation_timeout:.0f}s"
         except PlaywrightError as e:
             error = re.sub(r"^Page\.goto: | at \S+$", "", str(e).splitlines()[0])
-        if page.url in ("", "about:blank") or page.url.startswith("chrome-error://"):  # nothing from the site
-            status = document.status
-            if status is not None and status >= 400:  # without any content, for which the browser shows its own page
-                return _error_page(status)
+        if page.url in ("", "about:blank") or page.url.startswith("chrome-error://"):
+            if self.status is not None and self.status >= 400:  # without a page, so that the browser shows its own
+                return _error_page(self.status)
             return Capture(error=f"navigation failed: {error or 'the browser showed an error page'}")
         if error is not None:
             logger.info(f"Navigation error ({error}); capturing what has loaded: {url}")
+        await self.settle()
+        return None
+
+    async def settle(self) -> None:
+        """Wait until the page has loaded, passed a bot check that needs no person, and shows text."""
+        page = self.page
         await _wait_for_load(page, LOAD_SECONDS)
         if _JS_CHALLENGE_TITLE.search(await page.title()):
             await _wait_until(page, f"() => !/{_JS_CHALLENGE_TITLE.pattern}/i.test(document.title)", CHALLENGE_SECONDS)
             await _wait_for_load(page, CHALLENGE_SECONDS)
         await _wait_until(page, _HAS_TEXT, TEXT_SECONDS)
-        final_url = page.url  # before scrolling, which some pages answer by changing their URL
 
+    async def read(self, judge: bool = True) -> Capture:
+        """Capture what the page shows now; without ``judge``, also what reads like a refusal or an error page."""
+        page, cdp = self.page, self._cdp
+        final_url = page.url  # before scrolling, which some pages answer by changing their URL
         height = min(await _scroll_through(page), MAX_HEIGHT)
         # page.set_viewport_size() resizes the browser's window too, by the wrong height if it has a toolbar
         await cdp.send("Emulation.setDeviceMetricsOverride",
@@ -391,7 +432,9 @@ class BatchBrowserManager:
         screenshot = await _take_screenshot(cdp)
         text = await asyncio.to_thread(html_to_markdown, await page.evaluate(_PAGE_HTML))  # slow on large pages
 
-        status = document.status
+        status = self.status
+        if not judge:
+            return Capture(screenshot=screenshot, text=text, status=status, final_url=final_url)
         block = detect_block(status, await page.title(), text)
         if block is not None:
             return Capture(error=f"blocked: {block}", blocked=True, status=status)
@@ -401,26 +444,9 @@ class BatchBrowserManager:
             return Capture(error="the page is blank", status=status)
         return Capture(screenshot=screenshot, text=text, status=status, final_url=final_url)
 
-
-class _Document:
-    """The document that a page shows, watched while the browser receives it.
-
-    ``status`` is its HTTP status: that of the last document received, so the
-    one after redirects and passed bot checks.  A file, which the browser would
-    show in its PDF viewer or download, is read here instead: ``file`` is then a
-    task that returns its capture.  It closes the page once it has a PDF; after
-    any other file, the page stays as it is, as after a download that it started.
-    """
-
-    def __init__(self, page: Page, cdp: CDPSession):
-        self.page = page
-        self.cdp = cdp
-        self.status: Optional[int] = None
-        self.file: Optional[asyncio.Task[Capture]] = None
-
-    async def watch(self) -> None:
-        """Pause the documents that the page and its frames receive, to look at each before the browser does."""
-        frame = (await self.cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+    async def watch_documents(self) -> None:
+        """Look at each document that the page receives before the browser does; to be called before the first one."""
+        frame = (await self._cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
 
         async def paused(event: dict) -> None:
             status = event.get("responseStatusCode")
@@ -430,17 +456,17 @@ class _Document:
                 kind = headers.get("content-type", "")
                 if not 300 <= status < 400 and ("pdf" in kind or "octet-stream" in kind
                                                 or headers.get("content-disposition", "").startswith("attachment")):
-                    self.file = asyncio.ensure_future(self._capture_file(event["requestId"], event["request"]["url"],
-                                                                         status))
+                    self._file = asyncio.ensure_future(self._capture_file(event["requestId"], event["request"]["url"],
+                                                                          status))
                     return
                 self.status = status
             try:
-                await self.cdp.send("Fetch.continueRequest", {"requestId": event["requestId"]})
+                await self._cdp.send("Fetch.continueRequest", {"requestId": event["requestId"]})
             except PlaywrightError:  # the page has gone on to another document, or is closed
                 pass
 
-        self.cdp.on("Fetch.requestPaused", paused)
-        await self.cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Response"}]})
+        self._cdp.on("Fetch.requestPaused", paused)
+        await self._cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Response"}]})
 
     async def _capture_file(self, request_id: str, url: str, status: int) -> Capture:
         capture = await self._read_file(request_id, url)
@@ -449,17 +475,17 @@ class _Document:
             if capture.ok:
                 await self.page.close()  # ends the navigation, which would wait for the document
             else:
-                await self.cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                await self._cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
         except PlaywrightError:
             pass
         return capture
 
     async def _read_file(self, request_id: str, url: str) -> Capture:
         try:
-            stream = (await self.cdp.send("Fetch.takeResponseBodyAsStream", {"requestId": request_id}))["stream"]
+            stream = (await self._cdp.send("Fetch.takeResponseBodyAsStream", {"requestId": request_id}))["stream"]
             data = bytearray()
             while True:
-                part = await self.cdp.send("IO.read", {"handle": stream, "size": 2 ** 20})
+                part = await self._cdp.send("IO.read", {"handle": stream, "size": 2 ** 20})
                 data += base64.b64decode(part["data"]) if part.get("base64Encoded") else part["data"].encode()
                 if (part["eof"] or len(data) >= 1024) and not is_pdf(data):
                     return Capture(error="the URL serves a file that is not a PDF")

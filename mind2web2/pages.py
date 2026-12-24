@@ -127,58 +127,67 @@ class PageLoader:
             self.logger.warning(f"{url} is unavailable: its capture failed ({entry.reason})")
             return None
         # Reading and re-encoding images in the event loop would stall concurrent evaluations
-        page = await asyncio.to_thread(self._read_pdf if entry.type == "pdf" else self._read_web, url, entry)
+        page = await asyncio.to_thread(read_page, self.cache, url, entry, self.config, self.logger)
         if page is not None:
             self.logger.debug(f"Loaded {url}: {len(page.text)} characters of text, {len(page.images)} images")
         return page
 
-    def _read_web(self, url: str, entry: Entry) -> Page:
-        text = self.cache.text(entry)
-        screenshot = self.cache.screenshot(entry)
-        try:
-            with Image.open(io.BytesIO(screenshot)) as image:
-                images = self._encode(image.convert("RGB"))
-        except Exception as exc:  # sent unchanged, the image could exceed the size limits
-            self.logger.warning(f"Left out the screenshot of {url}, which could not be processed: {exc}")
-            images = []
-        return Page(url, truncate(text, self.config.max_text_bytes), tuple(images), split=len(images) > 1)
 
-    def _read_pdf(self, url: str, entry: Entry) -> Optional[Page]:
-        data = self.cache.pdf(entry)
-        budget = self.config.max_text_bytes
-        texts: List[str] = []
-        images: List[str] = []
-        split = False
-        size = 0
-        try:
-            for text, image in pdf_pages(data, self.config.image_max_width):
-                texts.append(text)
-                size += len(text.encode("utf-8", errors="replace"))
-                if image is not None and len(images) < MAX_IMAGE_PAGES:
-                    parts = self._encode(image)
-                    images += parts
-                    split = split or len(parts) > 1
-                if size > budget and image is None:  # later pages would be cut off
-                    break
-        except Exception as exc:
-            self.logger.warning(f"The PDF at {url} cannot be read beyond its first {len(texts)} pages: {exc}")
-        if not texts:
-            return None
-        return Page(url, truncate("\n".join(texts), budget), tuple(images), split)
+def read_page(cache: CacheFileSys, url: str, entry: Entry, config: EvaluatorConfig, logger: logging.Logger
+              ) -> Optional[Page]:
+    """A stored page as the judge sees it, or ``None`` if it cannot be read at all."""
+    return _read_pdf(cache, url, entry, config, logger) if entry.type == "pdf" else _read_web(cache, url, entry, config,
+                                                                                              logger)
 
-    def _encode(self, image: Image.Image) -> List[str]:
-        """``image`` as base64 JPEGs within the configured size: scaled down to the width, then split by height."""
-        config = self.config
-        if image.width > config.image_max_width:
-            height = max(1, int(image.height * config.image_max_width / image.width))
-            image = image.resize((config.image_max_width, height), Image.LANCZOS)
-        encoded = []
-        for part in split_screenshot(image, config.image_part_height, config.image_part_overlap,
-                                     config.image_max_parts):
-            buffer = io.BytesIO()
-            part.save(buffer, format="JPEG", quality=config.jpeg_quality, optimize=True)
-            encoded.append(base64.b64encode(buffer.getvalue()).decode())
-        return encoded
+
+def _read_web(cache: CacheFileSys, url: str, entry: Entry, config: EvaluatorConfig, logger: logging.Logger) -> Page:
+    text = cache.text(entry)
+    screenshot = cache.screenshot(entry)
+    try:
+        with Image.open(io.BytesIO(screenshot)) as image:
+            images = _encode(image.convert("RGB"), config)
+    except Exception as exc:  # sent unchanged, the image could exceed the size limits
+        logger.warning(f"Left out the screenshot of {url}, which could not be processed: {exc}")
+        images = []
+    return Page(url, truncate(text, config.max_text_bytes), tuple(images), split=len(images) > 1)
+
+
+def _read_pdf(cache: CacheFileSys, url: str, entry: Entry, config: EvaluatorConfig, logger: logging.Logger
+              ) -> Optional[Page]:
+    data = cache.pdf(entry)
+    budget = config.max_text_bytes
+    texts: List[str] = []
+    images: List[str] = []
+    split = False
+    size = 0
+    try:
+        for text, image in pdf_pages(data, config.image_max_width):
+            texts.append(text)
+            size += len(text.encode("utf-8", errors="replace"))
+            if image is not None and len(images) < MAX_IMAGE_PAGES:
+                parts = _encode(image, config)
+                images += parts
+                split = split or len(parts) > 1
+            if size > budget and image is None:  # later pages would be cut off
+                break
+    except Exception as exc:
+        logger.warning(f"The PDF at {url} cannot be read beyond its first {len(texts)} pages: {exc}")
+    if not texts:
+        return None
+    return Page(url, truncate("\n".join(texts), budget), tuple(images), split)
+
+
+def _encode(image: Image.Image, config: EvaluatorConfig) -> List[str]:
+    """``image`` as base64 JPEGs within the configured size: scaled down to the width, then split by height."""
+    if image.width > config.image_max_width:
+        height = max(1, int(image.height * config.image_max_width / image.width))
+        image = image.resize((config.image_max_width, height), Image.LANCZOS)
+    encoded = []
+    for part in split_screenshot(image, config.image_part_height, config.image_part_overlap, config.image_max_parts):
+        buffer = io.BytesIO()
+        part.save(buffer, format="JPEG", quality=config.jpeg_quality, optimize=True)
+        encoded.append(base64.b64encode(buffer.getvalue()).decode())
+    return encoded
 
 
 def truncate(text: str, max_bytes: int) -> str:

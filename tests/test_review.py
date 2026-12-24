@@ -1,0 +1,163 @@
+"""What is listed of an agent's captured pages, what seems wrong with them, and what can be done about it."""
+from __future__ import annotations
+
+import pytest
+
+from judging import pdf_bytes, png
+from mind2web2.review import AgentPages, PageNotFound, find_in_page
+from mind2web2.utils.cache_filesys import CacheFileSys
+from mind2web2.utils.page_info_retrieval import Capture
+
+A, B, C = "https://a.example.com/", "https://b.example.com/page", "https://c.example.com/page"
+
+
+@pytest.fixture
+def cache(tmp_path) -> CacheFileSys:
+    return CacheFileSys(tmp_path / "cache" / "agent" / "task")
+
+
+@pytest.fixture
+def pages(tmp_path) -> AgentPages:
+    return AgentPages("agent", tmp_path / "cache", tmp_path / "answers")
+
+
+@pytest.fixture
+def write_answer(tmp_path):
+    def write(run: int, text: str, task_id: str = "task") -> None:
+        path = tmp_path / "answers" / "agent" / task_id / f"answer_{run}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return write
+
+
+def listed(pages: AgentPages) -> dict:
+    return {page.url: (page.status, page.needs_attention, page.cited_by) for page in pages.pages("task")}
+
+
+def test_pages_are_listed_as_the_answers_cite_them(cache, pages, write_answer):
+    write_answer(1, f"First {B}, then http://www.a.example.com .")
+    write_answer(2, f"Only {A} and {C}")
+    cache.put_web(A, "The content of page a", png())
+    cache.put_pdf("https://uncited.example.com/paper", pdf_bytes("A paper"))
+    cache.record_failure(B, "blocked: HTTP 403", blocked=True)
+    assert pages.task_ids() == ["task"]
+    assert list(listed(pages).items()) == [
+        (B, ("refused", True, (1,))), (A, ("ready", False, (1, 2))), (C, ("pending", True, (2,))),
+        ("https://uncited.example.com/paper", ("ready", False, ()))]
+    [page] = pages.find("http://a.example.com")  # any spelling names the page
+    assert {run: [passage.line.text for passage in found] for run, found in pages.passages(page).items()} == {
+        1: [f"First {B}, then http://www.a.example.com ."], 2: [f"Only {A} and {C}"]}
+
+
+def test_what_other_programs_change_is_listed(cache, pages, write_answer):
+    write_answer(1, A)
+    assert listed(pages) == {A: ("pending", True, (1,))}
+    cache.put_web(A, "The content of page a", png())
+    assert listed(pages) == {A: ("ready", False, (1,))}
+    write_answer(1, f"{A} and {B}")
+    assert listed(pages) == {A: ("ready", False, (1,)), B: ("pending", True, (1,))}
+
+
+def test_a_page_that_another_one_was_redirected_to_is_not_missing(cache, pages, write_answer):
+    write_answer(1, f"{A} leads to {B}")
+    cache.put_web(A, "The content of page b", png(), final_url=B)
+    assert listed(pages) == {A: ("ready", False, (1,))}
+
+
+def test_an_id_names_a_page_of_one_task(pages, write_answer):
+    write_answer(1, A)
+    write_answer(1, A, task_id="other")
+    found = pages.find(A)
+    assert [page.task_id for page in found] == ["other", "task"] and len({page.id for page in found}) == 2
+    assert pages.find(found[1].id) == [found[1]] and pages.find(A, ["task"]) == [found[1]]
+    with pytest.raises(PageNotFound, match="'agent' has the ID or the URL 'nothing'"):
+        pages.find("nothing")
+
+
+def test_a_decision_holds_until_the_page_is_captured_again(cache, pages):
+    cache.record_failure(A, "HTTP 503")
+    [page] = pages.find(A)
+    assert (page.status, page.needs_attention) == ("failed", True)
+    page = pages.accept(page)
+    assert (page.status, page.needs_attention) == ("accepted", False)
+    page = pages.store(page, Capture(text="The content", screenshot=[png()], final_url=A))
+    assert (page.status, page.needs_attention) == ("ready", False)
+    page = pages.flag(page)
+    assert (page.status, page.needs_attention) == ("flagged", True) and cache.lookup(A) is not None  # used until then
+    page = pages.store(page, Capture(error="blocked: HTTP 403", blocked=True))
+    assert page.status == "flagged" and cache.lookup(A).stored  # what is stored is better than nothing
+    assert pages.clear(page).status == "ready"
+
+
+def test_what_a_person_has_seen_is_accepted_although_something_seems_wrong(pages, write_answer):
+    write_answer(1, A)
+    capture = Capture(text="Access denied", screenshot=[png()], final_url=A)
+    [page] = pages.find(A)
+    assert pages.store(page, capture).status == "check"
+    assert pages.store(page, capture, confirmed=True).status == "accepted"
+    assert pages.store(page, Capture(pdf=pdf_bytes("A paper"))).status == "ready"
+
+
+def test_a_page_that_was_never_captured_can_be_accepted(cache, pages, write_answer):
+    write_answer(1, A)
+    [page] = pages.find(A)
+    assert pages.accept(page).status == "accepted"
+    assert cache.lookup(A) is None  # evaluation still captures it
+
+
+def test_pages_can_be_added_renamed_and_removed(cache, pages):
+    added = pages.add("task", " b.example.com/page ")
+    assert (added.url, added.status) == (B, "pending")
+    assert pages.add("task", "http://www.b.example.com/page/") == added  # listed already
+    cache.put_web(A, "The content", png())
+    [page] = pages.find(A)
+    renamed = pages.rename(page, C)
+    assert (renamed.url, renamed.status) == (C, "ready")
+    with pytest.raises(ValueError, match="already has an entry"):
+        pages.rename(renamed, B)
+    for wrong in ("not a url", "javascript:alert(1)"):
+        with pytest.raises(ValueError, match="not the URL of a web page"):
+            pages.add("task", wrong)
+    assert (pages.remove(renamed), pages.remove(renamed)) == (True, False)
+    assert list(listed(pages)) == [B]
+
+
+CONTENT = "Ordinary content of a page. "
+
+
+@pytest.mark.parametrize("text, kind", [
+    (CONTENT, None),
+    ("", "empty"),
+    ("Access to this page has been denied.", "check"),
+    ("Your IP has been blocked by our security system", "check"),
+    ("Robot or human?\nActivate and hold the button", "check"),
+    ("Performance and security by Cloudflare", "check"),
+    ("Please log in to continue", "login"),
+    ("You must be logged in", "login"),
+    ("502 Bad Gateway nginx", "error"),
+    ("This site can’t be reached", "error"),
+    ("Oops! 404 - Page not found. Something went wrong.", "missing"),
+    ("The page you are looking for doesn't exist", "missing"),
+    (CONTENT * 200 + "Access denied. Please log in. 404 not found.", None),  # an article that uses the words
+    ("Contact us. This site is protected by reCAPTCHA and the Google Privacy Policy applies.", None),
+    ("The road was blocked on Monday. Log in | Sign up | Search", None),
+])
+def test_the_text_of_a_page_tells_what_seems_wrong_with_it(text, kind):
+    finding = find_in_page(text, "https://example.com/page")
+    assert (finding.kind if finding else None) == kind
+    assert finding is None or finding.needs_attention == (kind != "missing")
+
+
+@pytest.mark.parametrize("url, final_url, title, status, text, kind", [
+    ("https://example.com/a", "https://example.com/login?next=/a", "", None, "Welcome back", "login"),
+    ("https://example.com/login", "https://example.com/login", "", None, "Welcome back", None),
+    ("https://example.com/old/page", "https://example.com/", "", None, "Welcome", "missing"),
+    ("https://example.com/en", "https://example.com/en/", "", None, "Welcome", None),
+    ("https://example.com/a", "", "Just a moment...", None, "Checking", "check"),
+    ("https://example.com/a", "", "", 403, "", "check"),
+    ("https://example.com/a", "", "", 404, "Nothing here", "missing"),
+    ("https://example.com/chart.png", "", "", None, "", None),  # which has no text either
+])
+def test_where_a_page_led_to_and_how_it_was_sent_tell_too(url, final_url, title, status, text, kind):
+    finding = find_in_page(text, url, final_url, title, status)
+    assert (finding.kind if finding else None) == kind
