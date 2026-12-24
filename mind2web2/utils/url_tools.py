@@ -1,6 +1,6 @@
 """URLs: the form to open, the identity of the page they name, and the ones that an answer's text contains."""
 import re
-from typing import List, Optional
+from typing import Iterator, List, Optional, Tuple
 from urllib.parse import quote, unquote, unquote_plus, urlsplit, urlunsplit
 
 import validators
@@ -177,7 +177,11 @@ def regex_find_urls(text: str) -> List[str]:
     a table cell border (``page|text``); the text after the cut is searched
     for further URLs.  Only URLs that ``validators.url`` accepts are returned.
     """
-    urls: List[str] = []
+    return list(dict.fromkeys(url for _, _, url in locate_urls(text)))
+
+
+def locate_urls(text: str) -> Iterator[Tuple[int, int, str]]:
+    """The URLs that :func:`regex_find_urls` finds, each time they appear, with where they start and end in ``text``."""
     pos = 0
     while (match := _URL_RE.search(text, pos)) is not None:
         preceding = text[max(match.start() - 2, 0):match.start()]
@@ -190,5 +194,6 @@ def regex_find_urls(text: str) -> List[str]:
         if bare and _is_display_text(raw, text[pos:pos + 2]):
             continue
         if validators.url(url, consider_tld=bare):
-            urls.append(url)
-    return list(dict.fromkeys(urls))
+            unescaped = _MARKDOWN_ESCAPE_RE.sub(r"\1", raw)
+            trimmed = len(unescaped) - len(_trim_url(unescaped, preceding))
+            yield match.start(), match.start() + len(raw) - trimmed, url

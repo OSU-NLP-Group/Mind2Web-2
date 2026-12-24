@@ -17,6 +17,7 @@ from mind2web2.cli import evaluate as evaluate_command
 from mind2web2.eval_runner import ScriptsNotFound, resolve_scripts_dir
 from mind2web2.llm_client import DEFAULT_JUDGE_MODEL, JudgeConfig, JudgeError, JudgeUsage
 from mind2web2.pages import shared_browser
+from mind2web2.utils.cache_filesys import CacheFileSys
 
 from offline_eval import FakeLLMClient, SyntheticCache
 
@@ -193,6 +194,16 @@ def test_evaluate_says_at_the_start_which_tasks_lack_google_maps(tmp_path, run_e
     monkeypatch.setenv("GOOGLE_MAPS_API_KEY", "key")
     assert run_evaluate() == 0
     assert "Google Maps" not in capsys.readouterr().out
+
+
+def test_evaluate_says_at_the_start_how_many_cited_pages_need_attention(tmp_path, run_evaluate, capsys):
+    cache = CacheFileSys(tmp_path / "cache" / "agent" / "t1")
+    cache.record_failure("https://a.example/1", "blocked: HTTP 403", blocked=True)
+    assert run_evaluate() == 0
+    assert "1 of the 2 cited pages needs attention" in capsys.readouterr().out
+    cache.set_reviews({"https://a.example/1": "ok"})  # somebody has decided to go on without it
+    assert run_evaluate() == 0
+    assert "attention" not in capsys.readouterr().out
 
 
 def test_evaluate_scores_every_answer_and_saves_the_metrics(tmp_path, run_evaluate, capsys):

@@ -36,6 +36,11 @@ class EvaluatorConfig:
         if self.votes < 1 or self.votes % 2 == 0:
             raise ValueError(f"votes must be odd, so that a check always has a majority; got {self.votes}")
 
+    @property
+    def image_max_height(self) -> int:
+        """How much the judge sees of a long screenshot that is ``image_max_width`` pixels wide, in pixels from its top."""
+        return self.image_part_height + (self.image_max_parts - 1) * (self.image_part_height - self.image_part_overlap)
+
     def as_dict(self) -> dict:
         """The settings by name, as recorded in each evaluation result."""
         return asdict(self)

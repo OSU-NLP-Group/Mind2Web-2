@@ -10,6 +10,8 @@ Usage::
 
     uv run mind2web2 validate <agent_name> --task-list test_set.csv
     uv run mind2web2 cache <agent_name>
+    uv run mind2web2 review <agent_name>
+    uv run mind2web2 pages list <agent_name>
     uv run mind2web2 evaluate <agent_name>
     uv run mind2web2 metrics <agent_name>
     uv run mind2web2 report <agent_name>
@@ -17,10 +19,12 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import io
+import sys
 
-from . import cache, evaluate, metrics, report, validate
+from . import cache, evaluate, metrics, pages, report, review, validate
 
-COMMANDS = (validate, cache, evaluate, metrics, report)
+COMMANDS = (validate, cache, review, pages, evaluate, metrics, report)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,5 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):  # not one that a caller has put in its place
+            # Pages and answers contain any character.  For a file or a pipe, Windows would choose an encoding that lacks
+            # most of them, and no encoding has the halves of characters that some PDFs yield
+            stream.reconfigure(encoding=None if stream.isatty() else "utf-8", errors="replace")
     args = build_parser().parse_args(argv)
     return args.run(args)

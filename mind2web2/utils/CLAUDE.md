@@ -3,10 +3,11 @@
 ## Modules
 
 ### cache_filesys.py — The Page Cache of a Task
-`CacheFileSys(task_dir)`; the module docstring shows the files. `index.json` has one `Entry` per page: `web` or `pdf` (stored), `failed` (with the reason), or `pending` (a person asked for it in the Cache Manager).
+`CacheFileSys(task_dir)`; the module docstring shows the files. `index.json` has one `Entry` per page: `web` or `pdf` (stored), `failed` (with the reason), or `pending` (somebody asked for it to be captured).
 - `lookup(url)`: what evaluation uses: the stored page, or else the failure; `None` if the page is still to be captured. A page is also found by the URL that its capture was redirected to. `entry(url)` is the entry of `url` itself, whatever its type.
 - `text(entry)`, `screenshot(entry)`, `pdf(entry)`: the content.
-- `put_web()`, `put_pdf()`, `record_failure()`, `set_pending()`, `set_review()`, `rename()`, `remove()`: changes. Each is on disk when it returns, and several processes can change one task at once.
+- `put_web()`, `put_pdf()`, `record_failure()`, `add()`, `set_reviews()`, `remove()`: changes. Each is on disk when it returns, and several processes can change one task at once.
+- What a person decided (`Entry.review`) belongs to one capture, so a new one starts without it. Only a failure that follows a failure keeps it.
 - Pages are identified by `url_tools.page_key(url)`, never by comparing URLs.
 - `Entry.version` changes when the page's content does. Results record it, and are not reused once it differs.
 - A cache written in the earlier format (`index.json` with a content type per URL) is read as it is, and converted by the first change.
@@ -15,12 +16,14 @@
 **`BatchBrowserManager`**: captures pages concurrently in Chromium (patchright). Its docstring says which failures are retried. A page that a site refuses is tried in up to three kinds of browser (`_SharedBrowser`), since sites differ in what they refuse. Try a change to how a browser is started on pages of many sites, Reddit and sites behind Cloudflare among them: what one site wants, another may refuse.
 - `capture(url, logger)` → `Capture`: `pdf`, if the URL serves one, or else `text` (Markdown) and `screenshot` (PNG images of its parts, from top to bottom), and `final_url`, the URL after redirects. After a failure `error` says why, and `blocked` is true if the site refused the browser (`detect_block`).
 - Every kind is the full Chromium with its own user agent, also without a window. Do not make it claim to be another browser: sites compare what a browser says with how it behaves, and refuse those that do not match.
-- `_Document` pauses each document that the page receives, to read its status and to take PDFs. So each URL is requested once, and a PDF is found however it is served.
+- Each document that a page receives is paused, to read its status and to take PDFs (`Tab.watch_documents()`). So each URL is requested once, and a PDF is found however it is served.
 - What waits or scrolls is a loop in Python: timers do not run in a page that may not run scripts.
-- `_SCROLL_TO` and `_PAGE_HTML` are also in the Chrome extension (`cache_manager_web/extension/background.js`), and a test compares them.
+- `Tab` is one page while it is captured. The crawler and the window for people (`capture_window.py`) both capture with it, so that a page is stored the same way by either.
+- `Tab.watch_input()` notices what a person does in a page, through a function that the page's own scripts cannot see. The browser reports a click before the document to which it leads. Do not ask the page instead: `page.evaluate()` gets no answer while the next document is on its way.
+- A tab that crashes gives no answer any more, not even an error, so `Tab` closes it at once.
 
 ### pdf.py — PDF Files
-`is_pdf(data)`, and `pdf_pages(data, width)`: the text of each page (up to 1000), with an image of it (up to 50). It is synchronous, so run it in a worker thread. PDFium must not run in two threads at once, so every call holds a lock.
+`is_pdf(data)`, `pdf_is_readable(source)`, and `pdf_pages(data, width)`: the text of each page (up to 1000), with an image of it (up to 50). `pdf_sizes()` and `pdf_page_image()` give the sizes and a single page, for the app. All of them are synchronous, so run them in a worker thread. PDFium must not run in two threads at once, so every call holds a lock.
 
 ### logging_setup.py — Log Files and Console Output
 Every log is written twice: a readable `.log` file (INFO and above) and a `.jsonl` file (DEBUG and above, one JSON object per record with every field passed in `extra`).

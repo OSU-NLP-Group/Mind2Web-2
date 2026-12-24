@@ -230,15 +230,9 @@ class Thumbnails:
             if self.over_budget:
                 self._dropped.add((task_id, url))
                 return None
-            from PIL import Image
-            with Image.open(io.BytesIO(cache.screenshot(entry))) as image:
-                image = image.convert("RGB")
-                height = round(image.height * THUMBNAIL_WIDTH / image.width)
-                image = image.resize((THUMBNAIL_WIDTH, max(height, 1)), Image.LANCZOS)
-                image = image.crop((0, 0, THUMBNAIL_WIDTH, min(image.height, THUMBNAIL_HEIGHT)))
-                thumb_height = image.height
-                buffer = io.BytesIO()
-                image.save(buffer, format="JPEG", quality=60, optimize=True)
+            from .thumbnails import top_of_page
+            image, buffer = top_of_page(cache, entry, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT), io.BytesIO()
+            image.save(buffer, format="JPEG", quality=60, optimize=True)
         except Exception as exc:
             logger.warning("No thumbnail of %s in task %s: %s", url, task_id, exc)
             return None
@@ -248,7 +242,7 @@ class Thumbnails:
             self._dropped.add((task_id, url))
             return None
         self.used += len(data)
-        symbol = (f"th{len(self._images)}", thumb_height)
+        symbol = (f"th{len(self._images)}", image.height)
         self._images.append((*symbol, data))
         return symbol
 

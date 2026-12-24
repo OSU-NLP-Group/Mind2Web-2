@@ -22,4 +22,4 @@ jobs:
       - name: Install the browser
         run: uv run patchright install --with-deps --no-shell chromium
       - name: Run tests
-        run: uv run pytest -q
+        run: uv run pytest -q -n 4 --dist worksteal

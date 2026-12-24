@@ -45,6 +45,10 @@ class ScriptedJudge:
         return self.requests[index]["messages"][-1]["content"]
 
 
+CONTENT = "The content of a page. " * 20
+"""As much text as a page has that seems right."""
+
+
 def png(width: int = 40, height: int = 30, color=(220, 0, 0)) -> bytes:
     buffer = io.BytesIO()
     Image.new("RGB", (width, height), color).save(buffer, format="PNG")

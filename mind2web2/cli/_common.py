@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import shlex
+import sys
 from pathlib import Path
+from typing import Iterable
 
+from ..review import AgentPages, agent_names
 from ..submission import TaskInfo, load_task_list
 
 
@@ -15,6 +19,14 @@ def positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
+def port(text: str) -> int:
+    """``argparse`` type for a TCP port to listen on."""
+    value = positive_int(text)
+    if value > 65535:
+        raise argparse.ArgumentTypeError(f"must be at most 65535, got {value}")
     return value
 
 
@@ -31,6 +43,39 @@ def positive_seconds(text: str) -> float:
 
 def add_agent(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("agent", help="Agent name: the agent's directory name under the answers, cache, and results directories.")
+
+
+def agent_exists(args: argparse.Namespace) -> bool:
+    """Whether the agent has answers or a cache; if not, prints which agents there are."""
+    known = agent_names(args.cache_dir, args.answers_dir)
+    if args.agent not in known:
+        print(f"No agent {args.agent!r} under {args.answers_dir} or {args.cache_dir}. "
+              f"Agents: {', '.join(known) or 'none'}", file=sys.stderr)
+    return args.agent in known
+
+
+def advice_on_pages(args: argparse.Namespace, task_ids: Iterable[str]) -> str:
+    """How to fix the cited pages of these tasks that need attention, or "" if there are none.
+
+    Pages that nobody has tried to capture yet do not count, since the evaluation captures them.
+    """
+    agent_pages, cited = AgentPages(args.agent, args.cache_dir, args.answers_dir), []
+    for task_id in task_ids:
+        try:
+            cited += [page for page in agent_pages.pages(task_id) if page.cited_by]
+        except ValueError:  # its cache cannot be read, which the command itself reports
+            continue
+    broken = sum(page.needs_attention and page.status != "pending" for page in cited)
+    if not broken:
+        return ""
+    agent = shlex.join([args.agent, *(word for option, folder, usual in (("--cache-dir", args.cache_dir, "cache"),
+                                                                         ("--answers-dir", args.answers_dir, "answers"))
+                                      if str(folder) != usual for word in (option, str(folder)))])
+    return (f"{broken} of the {len(cited)} cited pages {'needs' if broken == 1 else 'need'} attention, for example because "
+            f"a site refused the browser or asked for a login.\nA claim that needs such a page usually fails, whether it is "
+            f"right or not. To capture the pages in a window of Chrome, where you can help:\n"
+            f"  uv run mind2web2 review {agent}                    # in an app\n"
+            f"  uv run mind2web2 pages capture {agent} --window    # from the command line")
 
 
 def add_answers_dir(parser: argparse.ArgumentParser) -> None:

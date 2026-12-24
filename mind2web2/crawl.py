@@ -18,7 +18,7 @@ from tqdm import tqdm
 
 from .submission import list_answer_files
 from .utils.cache_filesys import CacheFileSys, Entry
-from .utils.page_info_retrieval import BatchBrowserManager
+from .utils.page_info_retrieval import BatchBrowserManager, Capture
 from .utils.url_tools import page_key, regex_find_urls, web_url
 
 #: What can become of a cited page: it was in the cache, it was left out because its capture had failed
@@ -49,6 +49,14 @@ def cited_pages(answers_root: Path, agent: str, task_id: str) -> List[List[str]]
             for spellings in pages.values()]
 
 
+async def capture_url(url: str, browser: BatchBrowserManager, logger: Logger) -> Capture:
+    """Capture what is at a URL."""
+    capture = await browser.capture(url, logger)
+    if not capture.ok and "://arxiv.org/" in url:  # arXiv serves programs from a site of their own
+        capture = await browser.capture(url.replace("://arxiv.org/", "://export.arxiv.org/"), logger)
+    return capture
+
+
 async def capture_page(urls: Sequence[str], cache: CacheFileSys, browser: BatchBrowserManager,
                        logger: Logger) -> Entry:
     """Capture a page and store it, or the reason why that failed; returns its cache entry.
@@ -58,9 +66,7 @@ async def capture_page(urls: Sequence[str], cache: CacheFileSys, browser: BatchB
     """
     failures = []
     for url in urls:
-        capture = await browser.capture(url, logger)
-        if not capture.ok and "://arxiv.org/" in url:  # arXiv serves programs from a site of their own
-            capture = await browser.capture(url.replace("://arxiv.org/", "://export.arxiv.org/"), logger)
+        capture = await capture_url(url, browser, logger)
         if capture.pdf is not None:
             return await asyncio.to_thread(cache.put_pdf, url, capture.pdf, capture.final_url)
         if capture.ok:

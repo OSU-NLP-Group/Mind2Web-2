@@ -16,6 +16,7 @@ Mind2Web 2 is a benchmark for agentic search systems, such as deep research agen
 
 ## 🆕 Updates
 
+- **2026/12/24**: `mind2web2 review` shows the webpages that an agent cites as they were captured, and lets you [capture the broken ones again](docs/page-review.md). `mind2web2 pages` does the same for scripts and coding agents. They replace the Cache Manager.
 - **2026/12/23**: The judge is now `gpt-6.1-terra`, because OpenAI has shut down `o4-mini`, the judge of the paper. A single command, `mind2web2`, now checks answers, caches webpages, evaluates, and reports the results.
 - **2025/10/23**: To improve accessibility and adoption of Mind2Web 2, all evaluation scripts are released for both public dev set and test set. Check out the [Run Evaluation Locally Yourself](#-run-evaluation-locally-yourself) section for instructions.
 - **2025/07/17**: Check out our [submission guideline](#-submission-guideline). We welcome all submissions and look forward to your participation!
@@ -109,15 +110,17 @@ uv run mind2web2 cache <agent_name>
 
 This stores every page that the answers cite, so that the judge sees it as it was when your agent answered. Run it soon after you have collected the answers.
 
-Some pages show a CAPTCHA, need a login, or refuse automated browsers. The **[Cache Manager](cache_manager_web/README.md)** lists them, and captures them in your own Chrome:
+Some pages show a CAPTCHA, need a login, or refuse automated browsers. This opens an app that shows them, and that captures them in a window of Chrome, where you can help:
 
 ```bash
-uv run python cache_manager_web/run.py <agent_name>
+uv run mind2web2 review <agent_name>
 ```
 
 <div align="center">
-  <img src="./assets/cache_manager_ui.png" alt="The Cache Manager" width="900"/>
+  <img src="./assets/review_sheet.jpg" alt="The app with the pages that an agent's answers cite" width="900"/>
 </div>
+
+Scripts and coding agents can do the same with `mind2web2 pages`. [docs/page-review.md](docs/page-review.md) explains both.
 
 ### 4. Evaluate
 

@@ -210,7 +210,7 @@ def test_a_result_is_reused_until_a_page_it_used_is_captured_again(tmp_path, mon
     assert judged() and not judged()
     cache.put_web(unused, "Another text", png())
     cache.put_web(used, "Page text", png())  # captured again, with the same content
-    cache.set_review(used, "ok")
+    cache.set_reviews({used: "ok"})
     assert not judged()
     cache.put_web(used, "Another text", png())
     assert judged() and not judged()
@@ -219,7 +219,8 @@ def test_a_result_is_reused_until_a_page_it_used_is_captured_again(tmp_path, mon
         return cache.put_web(urls[0], "Captured live", png())
 
     monkeypatch.setattr(pages, "capture_page", capture_page)
-    cache.set_pending(used)  # a person asked for a new capture
+    cache.remove(used)
+    cache.add(used)  # a person asked for a new capture
     assert judged() and not judged()
     for url in (*TWO_SOURCES, unused):
         cache.remove(url)

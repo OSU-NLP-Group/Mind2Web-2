@@ -10,9 +10,9 @@ import pytest
 from mind2web2.cli import build_parser
 
 ROOT = Path(__file__).parent.parent
-DOCUMENTS = [ROOT / "README.md", ROOT / "CLAUDE.md", ROOT / "eval_scripts" / "README.md",
-             *sorted(ROOT.glob("docs/*.md")), *sorted(ROOT.glob("cache_manager_web/*.md")),
-             *sorted(ROOT.glob("mind2web2/**/CLAUDE.md"))]
+DOCUMENTS = [ROOT / "README.md", ROOT / "CLAUDE.md", ROOT / "AGENTS.md", ROOT / "eval_scripts" / "README.md",
+             *sorted(ROOT.glob("docs/*.md")), *sorted(ROOT.glob("mind2web2/**/CLAUDE.md")),
+             *sorted(ROOT.glob(".claude/skills/*/SKILL.md"))]
 
 
 def anchors(document: Path) -> set[str]:
@@ -39,6 +39,6 @@ def test_commands_exist_with_their_options(document):
     text = document.read_text(encoding="utf-8").replace("\\\n", " ")
     blocks = "\n".join(re.findall(r"```bash\n(.*?)```", text, flags=re.DOTALL))
     commands = re.findall(r"^(?:uv run )?mind2web2 (.+)$", blocks, flags=re.MULTILINE)
-    commands += re.findall(r"`(?:uv run )?mind2web2 ([a-z]+ <agent_name>[^`]*)`", text)
+    commands += re.findall(r"`(?:uv run )?mind2web2 ([a-z]+(?: [a-z]+)? <agent_name>[^`]*)`", text)
     for command in commands:
         build_parser().parse_args(shlex.split(re.sub(r"<(\w+)>", r"\1", command), comments=True))

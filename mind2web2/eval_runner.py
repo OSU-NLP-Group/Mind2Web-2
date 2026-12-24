@@ -256,7 +256,7 @@ async def evaluate_task(
     default :class:`EvaluatorConfig` settings,
     :data:`mind2web2.results.SCORING_VERSION`, and
     :data:`mind2web2.results.EVAL_DATE_VARIABLE`, and no page that it used has
-    been captured again since, for example in the Cache Manager; with
+    been captured again since, for example with ``mind2web2 review``; with
     ``overwrite``, it never is.  Before an answer is evaluated, its earlier
     results move to ``results/superseded/``.
 
