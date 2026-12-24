@@ -24,7 +24,8 @@ def register(subparsers) -> None:
                         help="Address to listen on (default: %(default)s). With 0.0.0.0, anyone who can reach this "
                              "computer can read and change the cache.")
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser.")
-    parser.set_defaults(run=run)
+    parser.set_defaults(run=run, defaults={
+        name: parser.get_default(name) for name in ("cache_dir", "answers_dir", "host")})
 
 
 def run(args: argparse.Namespace) -> int:
@@ -37,8 +38,13 @@ def run(args: argparse.Namespace) -> int:
               f"Run the command in the folder that holds them, or name them with --answers-dir and --cache-dir.",
               file=sys.stderr)
         return 1
+    command = ["uv", "run", "mind2web2", "review", *([args.agent] if args.agent else [])]
+    for option in ("cache_dir", "answers_dir", "host"):
+        if (value := getattr(args, option)) != args.defaults[option]:
+            command += [f"--{option.replace('_', '-')}", str(value)]
     try:
-        serve(args.cache_dir, args.answers_dir, args.agent, args.host, args.port, open_browser=not args.no_browser)
+        serve(args.cache_dir, args.answers_dir, args.agent, args.host, args.port, open_browser=not args.no_browser,
+              command=command)
     except OSError as exc:
         where = args.host + (f", port {args.port}" if args.port else "")
         print(f"The app cannot listen on {where}: {exc.strerror or exc}", file=sys.stderr)

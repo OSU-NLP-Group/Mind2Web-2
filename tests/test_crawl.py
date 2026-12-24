@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from judging import png
+from judging import CONTENT, png
 from mind2web2 import cli, crawl
 from mind2web2.cli import cache as cache_command
 from mind2web2.crawl import cited_pages
@@ -188,7 +188,7 @@ class StubBrowser:
             return Capture(error="blocked: HTTP 403", blocked=True, status=403)
         if url.endswith("/boom"):
             raise RuntimeError("unexpected")
-        return Capture(screenshot=[png()], text=f"Page at {url}")
+        return Capture(screenshot=[png()], text=f"Page at {url}. {CONTENT}")
 
 
 def run_cache(tmp_path, *options: str) -> int:
@@ -210,7 +210,7 @@ def test_cache_command_stores_pages_and_reports_outcomes(tmp_path, monkeypatch, 
     assert run_cache(tmp_path, "--max-pages", "2") == 0
     out = capsys.readouterr().out
     assert task_row(out) == [2, 0, 0, 1, 0, 1, 0]
-    assert "The judge cannot use 1 of the 2 cited pages" in out
+    assert "1 of the 2 cited pages needs attention" in out
     [command] = re.findall(r"^  uv run mind2web2 (pages capture .*?) +#", out, re.M)
     assert cli.build_parser().parse_args(shlex.split(command)).cache_dir == tmp_path / "cache"
     browser = StubBrowser.instances[-1]

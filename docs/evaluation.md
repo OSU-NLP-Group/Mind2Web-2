@@ -24,7 +24,7 @@ Every command takes `--answers-dir`, `--cache-dir`, or `--results-dir` if the fo
 `mind2web2 cache <agent_name>` finds the URLs in the answers, and stores each page in `cache/<agent_name>/<task_id>/`: its text and a screenshot, or the file if the URL serves a PDF. A page is stored once, also if the answers spell its URL differently, for example with and without `www.` or tracking parameters.
 
 - **Running it again** captures only the pages that are not stored yet. Pages whose capture failed are left out, unless you add `--retry-failed`.
-- **Pages that the judge cannot use**, because a site refused the browser or asked for a login, are counted at the end of the run. A claim that needs such a page fails. So before you evaluate, [review the captured pages](page-review.md), and have the broken ones captured again with your help.
+- **Pages that need attention**, for example because a site refused the browser or asked for a login, are counted at the end of the run. A claim that needs such a page usually fails, whether it is right or not. So before you evaluate, [review the captured pages](page-review.md), and have the broken ones captured again with your help.
 - **Pages that are missing** when the evaluation needs them, for example because the answer splits a URL across two lines, are captured then, and stored in the cache too.
 
 `--max-pages` sets how many pages are open at once.

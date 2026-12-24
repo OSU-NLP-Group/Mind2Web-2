@@ -55,7 +55,7 @@ def agent_exists(args: argparse.Namespace) -> bool:
 
 
 def advice_on_pages(args: argparse.Namespace, task_ids: Iterable[str]) -> str:
-    """How to fix the cited pages of these tasks that the judge cannot use, or "" if there are none.
+    """How to fix the cited pages of these tasks that need attention, or "" if there are none.
 
     Pages that nobody has tried to capture yet do not count, since the evaluation captures them.
     """
@@ -65,15 +65,15 @@ def advice_on_pages(args: argparse.Namespace, task_ids: Iterable[str]) -> str:
             cited += [page for page in agent_pages.pages(task_id) if page.cited_by]
         except ValueError:  # its cache cannot be read, which the command itself reports
             continue
-    unusable = sum(page.needs_attention and page.status != "pending" for page in cited)
-    if not unusable:
+    broken = sum(page.needs_attention and page.status != "pending" for page in cited)
+    if not broken:
         return ""
     agent = shlex.join([args.agent, *(word for option, folder, usual in (("--cache-dir", args.cache_dir, "cache"),
                                                                          ("--answers-dir", args.answers_dir, "answers"))
                                       if str(folder) != usual for word in (option, str(folder)))])
-    return (f"The judge cannot use {unusable} of the {len(cited)} cited pages, because a site refused the browser or "
-            f"asked for a login, for example.\nA claim that needs such a page fails, whether it is right or not. "
-            f"To capture the pages in a window of Chrome, where you can help:\n"
+    return (f"{broken} of the {len(cited)} cited pages {'needs' if broken == 1 else 'need'} attention, for example because "
+            f"a site refused the browser or asked for a login.\nA claim that needs such a page usually fails, whether it is "
+            f"right or not. To capture the pages in a window of Chrome, where you can help:\n"
             f"  uv run mind2web2 review {agent}                    # in an app\n"
             f"  uv run mind2web2 pages capture {agent} --window    # from the command line")
 

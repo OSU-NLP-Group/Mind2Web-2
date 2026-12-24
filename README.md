@@ -16,6 +16,7 @@ Mind2Web 2 is a benchmark for agentic search systems, such as deep research agen
 
 ## 🆕 Updates
 
+- **2026/12/24**: `mind2web2 review` shows the webpages that an agent cites as they were captured, and lets you [capture the broken ones again](docs/page-review.md). `mind2web2 pages` does the same for scripts and coding agents. They replace the Cache Manager.
 - **2026/12/23**: The judge is now `gpt-6.1-terra`, because OpenAI has shut down `o4-mini`, the judge of the paper. A single command, `mind2web2`, now checks answers, caches webpages, evaluates, and reports the results.
 - **2025/10/23**: To improve accessibility and adoption of Mind2Web 2, all evaluation scripts are released for both public dev set and test set. Check out the [Run Evaluation Locally Yourself](#-run-evaluation-locally-yourself) section for instructions.
 - **2025/07/17**: Check out our [submission guideline](#-submission-guideline). We welcome all submissions and look forward to your participation!

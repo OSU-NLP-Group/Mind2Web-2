@@ -16,17 +16,20 @@ from __future__ import annotations
 
 import hashlib
 import re
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Hashable, Iterable, Iterator, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
+
+from pypdfium2 import PdfiumError
 
 from .citations import Line, Passage, passages, read_answer
 from .crawl import cited_pages
 from .submission import list_answer_files
 from .utils.cache_filesys import INDEX_FILE, CacheFileSys, Entry
 from .utils.page_info_retrieval import SHORT_PAGE_CHARS, Capture, detect_block
-from .utils.pdf import pdf_is_readable
+from .utils.pdf import pdf_is_readable, pdf_pages
 from .utils.url_tools import page_key, web_url
 
 # Values of Entry.review.  The Cache Manager, which this module replaced, also wrote "fixed" for a page that a person
@@ -44,7 +47,7 @@ _REVIEWS: Dict[Decision, str] = {"accept": ACCEPTED, "flag": FLAGGED, "clear": "
 class Finding(NamedTuple):
     """What the state of a page or its text tells about it."""
 
-    kind: Literal["pending", "refused", "failed", "flagged", "check", "login", "error", "empty", "missing"]
+    kind: Literal["pending", "refused", "failed", "flagged", "check", "login", "consent", "error", "empty", "missing"]
     message: str
 
     @property
@@ -57,6 +60,10 @@ def _wording(*phrases: str) -> re.Pattern:
     return re.compile("|".join(phrases).replace(" ", r"\s+"), re.IGNORECASE)
 
 
+LITTLE_TEXT_CHARS = 400
+"""A page with less text has hardly any content.  It may be a check, a login, or an error in words that are not known
+here, such as those of another language."""
+
 # What sites and browsers show instead of a page's content.  Only short pages are searched for it: a longer page has
 # content, and articles use the same words.
 _CHECK = _wording(
@@ -65,6 +72,7 @@ _CHECK = _wording(
     r"access (?:to this (?:page|site|website) )?(?:has been |is |was )?(?:denied|blocked|restricted)", r"403 forbidden",
     r"(?:you|request|ip|address) (?:have|has|was|were|is|are) (?:been )?blocked", r"security by cloudflare",
     r"cloudflare ray id", r"(?:unusual|suspicious) (?:traffic|activity)", r"security check (?:failed|required)",
+    r"click the button below to continue shopping",  # Amazon's
     r"安全验证", r"人机验证",
 )
 _LOGIN = _wording(
@@ -92,43 +100,49 @@ _MISSING = _wording(
     r"(?:is|are) (?:no longer available|not available anymore)",
 )
 # The first heading of a page that does not exist; it is enough, however long the page is
-_HEADING = re.compile(r"^#+ +(.+)$", re.MULTILINE)
+_HEADING = re.compile(r"^(#+) +(.+)$", re.MULTILINE)
 _MISSING_HEADING = _wording(r"(?:error )?404(?: error)?", r"(?:404\W+)?(?:(?:the |this )?page (?:was |could )?not (?:be )?found|not found)")
-_LOGIN_PATH = re.compile(r"/(?:log-?in|sign-?in|authwall|sso|auth)(?:[/._?-]|$)", re.IGNORECASE)
+_LOGIN_PATH = re.compile(r"/(?:(?:wp|user|member|customer)[-_])?(?:log[-_]?(?:in|on)|sign[-_]?(?:in|on)|authwall|sso|auth|authenticate|"
+                         r"sessions?/new)(?:[/._?-]|$)", re.IGNORECASE)
 _LOGIN_HOST = re.compile(r"(?:accounts?|auth|idp|login|signin|sso)\.", re.IGNORECASE)
 _CONSENT_HOST = re.compile(r"consent\.", re.IGNORECASE)  # where Google and Yahoo ask people in Europe about cookies
 _IMAGE_PATH = re.compile(r"\.(?:avif|gif|jpe?g|png|svg|webp)$", re.IGNORECASE)
+_START_PATH = re.compile(r"/?(?:[a-z]{2}(?:[-_][a-z]{2})?/?)?(?:(?:default|home|index|main|start|welcome)(?:\.\w+)?/?)?",
+                         re.IGNORECASE)  # such as /en-US/home.aspx
 
 
 def find_in_page(text: str, url: str, final_url: str = "", title: str = "", status: Optional[int] = None
                  ) -> Optional[Finding]:
     """What the text of a web page, opened at ``url`` and shown at ``final_url``, tells about it."""
     heading = _HEADING.search(text)
-    if heading is not None and _MISSING_HEADING.fullmatch(heading[1].strip(" .!*")):
+    if heading is not None and _MISSING_HEADING.fullmatch(heading[2].strip(" .!*")):
         return Finding("missing", "The site says that the page does not exist")
     text = " ".join(text.split())
+    before, after = urlsplit(url), urlsplit(final_url)
+    at_start = (Finding("missing", "The site sent the browser to its start page instead")
+                if not after.path.strip("/") and not _START_PATH.fullmatch(before.path)
+                and after.netloc.removeprefix("www.") == before.netloc.removeprefix("www.") else None)
     if len(text) >= SHORT_PAGE_CHARS:
-        return None
+        return at_start
     if refusal := detect_block(status, title, text):
         return Finding("check", f"The site refused the browser: {refusal}")
-    if not text:
-        return None if _IMAGE_PATH.search(urlsplit(url).path) else Finding("empty", "The page has no text")
     if match := _CHECK.search(text):
         return Finding("check", f"Reads like a bot check or a refusal: “{match[0]}”")
-    before, after = urlsplit(url), urlsplit(final_url)
     if (_LOGIN_PATH.search(after.path) and not _LOGIN_PATH.search(before.path)
             or _LOGIN_HOST.match(after.netloc) and not _LOGIN_HOST.match(before.netloc)):
         return Finding("login", "The site asked to log in")
     if _CONSENT_HOST.match(after.netloc) and not _CONSENT_HOST.match(before.netloc):
-        return Finding("check", "The site asked for consent to its cookies")
+        return Finding("consent", "The site asked for consent to its cookies")
     if match := _LOGIN.search(text):
         return Finding("login", f"Asks to log in: “{match[0]}”")
     if status in (404, 410) or _MISSING.search(text):
         return Finding("missing", "The site says that the page does not exist")
     if match := _ERROR.search(text):
         return Finding("error", f"Reads like an error page: “{match[0]}”")
-    if final_url and len(before.path.strip("/")) > 1 and not after.path.strip("/"):
-        return Finding("missing", "The site sent the browser to its start page instead")
+    if at_start is not None:
+        return at_start
+    if len(text) < LITTLE_TEXT_CHARS and not _IMAGE_PATH.search(before.path):
+        return Finding("empty", f"The page has only {len(text)} characters of text" if text else "The page has no text")
     return None
 
 
@@ -137,7 +151,7 @@ class CapturedPage:
     """A page that an agent's answer to a task cites, or that is in the cache of the task."""
 
     id: str
-    """Eight hexadecimal digits, the same in every run of a command; a page of two tasks has two."""
+    """Eight hexadecimal digits that always stand for the same page; a page of two tasks has two."""
     task_id: str
     entry: Entry
     """The entry of the page in the cache; ``pending`` also if it has none, since it was never captured."""
@@ -198,7 +212,7 @@ class AgentPages:
         self.answers_dir = Path(answers_dir) / agent
         self._caches: Dict[str, CacheFileSys] = {}
         self._answers: Dict[Path, _Answer] = {}
-        self._task_of: Dict[str, str] = {}  # the task of each page listed so far, by the page's ID
+        self._named: Dict[str, Tuple[str, str]] = {}  # the task and the key that each ID stands for, as far as listed
         # A page's files never change, so what was found in them is kept by their name
         self._findings: Dict[Tuple[str, str, str], Optional[Finding]] = {}
 
@@ -222,16 +236,16 @@ class AgentPages:
         entries = {page_key(entry.url): entry for entry in self.cache(task_id).entries()}
         cited: Dict[str, List[int]] = {}
         for run in self.runs(task_id):
-            for key in dict.fromkeys(self.listed_as(task_id, key) for key in self._answer(task_id, run).passages):
+            passages_of = self._answer(task_id, run).passages
+            self._named.update({_page_id(task_id, key): (task_id, key) for key in passages_of})
+            for key in dict.fromkeys(self.listed_as(task_id, key) for key in passages_of):
                 cited.setdefault(key, []).append(run)
-        spellings = {} if cited.keys() <= entries.keys() else {
-            page_key(urls[0]): urls[0] for urls in cited_pages(self.answers_dir.parent, self.agent, task_id)}
+        self._named.update({_page_id(task_id, key): (task_id, key) for key in entries})
+        spellings = {} if cited.keys() <= entries.keys() else self._spellings(task_id)
         listed = []
         for key in dict.fromkeys([*cited, *(self.listed_as(task_id, key) for key in entries)]):
             entry = entries.get(key) or Entry(spellings.get(key, key), "pending")
-            page_id = hashlib.sha256(f"{task_id} {key}".encode()).hexdigest()[:8]
-            self._task_of[page_id] = task_id
-            listed.append(CapturedPage(page_id, task_id, entry, self._look_at(task_id, entry),
+            listed.append(CapturedPage(_page_id(task_id, key), task_id, entry, self._look_at(task_id, entry),
                                        tuple(cited.get(key, ()))))
         return listed
 
@@ -254,13 +268,26 @@ class AgentPages:
         return tuple((path.name, *_file_state(path)) for path in files)
 
     def find(self, reference: str, task_ids: Optional[Sequence[str]] = None) -> List[CapturedPage]:
-        """The page with this ID, or the pages with this URL in any spelling, one per task that has it."""
-        page_id, key = reference.lower(), page_key(reference)
-        pages = (page for task_id in task_ids for page in self.pages(task_id)) if task_ids else self.every_page()
-        found = [page for page in pages if page_id == page.id or page_key(page.url) == self.listed_as(page.task_id, key)]
+        """The page with this ID, or the pages with this URL in any spelling, one per task that has it.
+
+        Another page may be listed for the one that is meant; see :meth:`listed_as`.
+        """
+        pages = [page for task_id in task_ids for page in self.pages(task_id)] if task_ids else list(self.every_page())
+        task_id, key = self._named.get(reference.lower(), (None, page_key(reference)))
+        found = [page for page in pages if task_id in (None, page.task_id)
+                 and page_key(page.url) == self.listed_as(page.task_id, key)]
         if not found:
             raise PageNotFound(f"No page of {self.agent!r} has the ID or the URL {reference!r}")
         return found
+
+    def meant(self, reference: str, listed: CapturedPage) -> CapturedPage:
+        """The very page that ``reference`` names, if ``listed``, which was found for it, is listed in its place."""
+        task_id = listed.task_id
+        _, key = self._named.get(reference.lower(), (task_id, page_key(reference)))
+        if key == page_key(listed.url):
+            return listed
+        entry = self.cache(task_id).entry(key) or Entry(self._spellings(task_id).get(key, key), "pending")
+        return CapturedPage(_page_id(task_id, key), task_id, entry, self._look_at(task_id, entry), listed.cited_by)
 
     def every_page(self) -> Iterator[CapturedPage]:
         """The pages of all tasks but those whose cache cannot be read."""
@@ -273,15 +300,19 @@ class AgentPages:
     def by_ids(self, ids: Iterable[str]) -> List[CapturedPage]:
         """The pages with these IDs."""
         ids = list(ids)
-        if not self._task_of.keys() >= set(ids):
-            for _ in self.every_page():  # which remembers the task of each
+        if not self._named.keys() >= set(ids):
+            for _ in self.every_page():  # which remembers what each ID stands for
                 pass
-        pages = {page.id: page for task_id in {self._task_of[page_id] for page_id in ids if page_id in self._task_of}
+        pages = {(page.task_id, page_key(page.url)): page
+                 for task_id in {self._named[page_id][0] for page_id in ids if page_id in self._named}
                  for page in self.pages(task_id)}
+        found = []
         for page_id in ids:
-            if page_id not in pages:
+            task_id, key = self._named.get(page_id, ("", ""))
+            if not task_id or (task_id, self.listed_as(task_id, key)) not in pages:
                 raise PageNotFound(f"No page of {self.agent!r} has the ID {page_id!r}")
-        return [pages[page_id] for page_id in ids]
+            found.append(pages[task_id, self.listed_as(task_id, key)])
+        return found
 
     def now(self, pages: Iterable[CapturedPage]) -> List[CapturedPage]:
         """What is listed for these pages by now, which may be a page whose capture was redirected to one of them."""
@@ -300,10 +331,27 @@ class AgentPages:
 
     def passages(self, page: CapturedPage) -> Dict[int, List[Passage]]:
         """The passages that cite a page, by run."""
-        key = page_key(page.url)
-        return {run: sorted((passage for cited, found in self._answer(page.task_id, run).passages.items()
-                             if self.listed_as(page.task_id, cited) == key for passage in found),
-                            key=lambda passage: passage.line.number) for run in page.cited_by}
+        found = {}
+        for run in page.cited_by:
+            by_line = {passage.line.number: passage for key, cited in self._answer(page.task_id, run).passages.items()
+                       if self.listed_as(page.task_id, key) == page_key(page.url) for passage in cited}
+            found[run] = [by_line[number] for number in sorted(by_line)]
+        return found
+
+    def heading(self, page: CapturedPage) -> str:
+        """What a captured page calls itself: its main heading, or else the first words of its text."""
+        cache, text, headings = self.cache(page.task_id), "", []
+        try:
+            if page.entry.type == "pdf":
+                with closing(pdf_pages(cache.pdf(page.entry), 1, max_images=0)) as sheets:
+                    text, _ = next(sheets, ("", None))
+            elif page.entry.stored:
+                text = cache.text(page.entry)
+                headings = _HEADING.findall(text)
+        except (OSError, PdfiumError):  # it cannot be read
+            return ""
+        _, heading = min(headings, key=lambda found: len(found[0]), default=("", text))
+        return " ".join(heading.replace("*", " ").split())[:100]
 
     # ------------------------------------------------------------------ changes
 
@@ -320,8 +368,14 @@ class AgentPages:
         """Keep what was captured of a page; a failure is recorded unless something is stored already.
 
         ``confirmed`` says that somebody has seen the page as it was captured.
+        Otherwise, it does not replace what somebody has accepted or stored after
+        ``page`` was listed, for example with another program.
         """
         cache, url, review = self.cache(page.task_id), page.url, ACCEPTED if confirmed else ""
+        now, before = cache.entry(url), page.entry
+        if (not confirmed and now is not None and now.review in _ACCEPTED
+                and (before.review not in _ACCEPTED or now.file != before.file)):
+            return self.now([page])[0]
         if capture.pdf is not None:
             cache.put_pdf(url, capture.pdf, capture.final_url, review)
         elif capture.ok:
@@ -344,6 +398,10 @@ class AgentPages:
         return self.cache(page.task_id).remove(page.url)
 
     # ------------------------------------------------------------------ internals
+
+    def _spellings(self, task_id: str) -> Dict[str, str]:
+        """The URLs of the pages that the answers cite, as they are written there, by their keys."""
+        return {page_key(urls[0]): urls[0] for urls in cited_pages(self.answers_dir.parent, self.agent, task_id)}
 
     def _has_entries(self, task_id: str) -> bool:
         try:
@@ -383,6 +441,10 @@ class AgentPages:
             except OSError as exc:
                 return Finding("failed", f"What was captured cannot be read: {exc}")
         return self._findings[key]
+
+
+def _page_id(task_id: str, key: str) -> str:
+    return hashlib.sha256(f"{task_id} {key}".encode()).hexdigest()[:8]
 
 
 def _file_state(path: Path) -> Tuple[int, ...]:

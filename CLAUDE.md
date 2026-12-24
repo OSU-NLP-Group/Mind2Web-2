@@ -26,6 +26,7 @@ mind2web2/                   # Core Python package
 ├── results.py               # Layout of the results
 ├── metrics.py               # The metrics of the paper and the leaderboard
 ├── report.py                # HTML report of an agent's results
+├── thumbnails.py            # Small pictures of captured pages, for the app, the report, and coding agents
 ├── harness.py               # HarnessError: failures of the environment, which leave an answer unscored
 ├── cli/                     # The `mind2web2` command (validate, cache, review, pages, evaluate, metrics, report)
 ├── api_tools/               # Services that eval scripts ask (Google Maps)

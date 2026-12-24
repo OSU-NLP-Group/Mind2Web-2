@@ -13,8 +13,8 @@ that the crawl did not find is captured by ``mind2web2 evaluate`` when a check
 needs it.
 
 The command prints one line per task with the number of its pages and how many
-of them ended in each outcome, and then how to fix the pages that the judge
-cannot use.  Exits with status 1 when no selected task has answers, the task list
+of them ended in each outcome, and then how to fix the pages that need
+attention.  Exits with status 1 when no selected task has answers, the task list
 cannot be read, the browser cannot be started, a task's answers or cache cannot
 be read, or a URL raised an unexpected error; and 0 otherwise, including when
 captures failed.

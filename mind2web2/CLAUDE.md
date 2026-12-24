@@ -41,16 +41,19 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 
 ### review.py, citations.py — The Captured Pages, for Whoever Checks Them
 - `AgentPages(agent, cache_dir, answers_dir)`: the pages of an agent (`CapturedPage`) with what seems wrong with them (`Finding`), the passages that cite them, and the changes that a person or an agent makes. The app and `mind2web2 pages` do everything through it, so they agree. It keeps no state of its own: all of it is in the tasks' caches.
-- `find_in_page()` tells by the text of a page whether it is a bot check, a login, or an error. Only short pages are searched, since articles use the same words. It decides what a person has to look at and when a tab of the window is captured, but never affects a score.
+- `find_in_page()` tells by the text of a page whether it is a bot check, a login, or an error. Only short pages are searched, since articles use the same words. A page with hardly any text always needs a look, since the known wordings are not those of every site and language. It decides what a person has to look at and when a tab of the window is captured, but never affects a score.
 - `read_answer()` gives an answer without its markup, and `passages()` the lines that cite a page, also through a list of references.
 
 ### capture_window.py, capture_files.py — Captures with the Help of a Person
 - `CaptureWindow`: opens pages in tabs of a visible browser with a profile of its own. A page that shows its content is captured at once, with the crawler's `Tab`; one that asks for a person waits for them. Pages of one site wait for its first one, so that a check has to be passed only once.
-- What a waiting tab shows is captured unasked only if nothing seems wrong with it and the page's own URL led to it. After a login, sites often go on to their start page or ask for a second step, and nothing of that may be stored for the cited page.
+- **A waiting tab is the person's.** The program looks at it, but never leads it anywhere unasked. It captures the tab unasked only if `_doubt()` finds no doubt that the tab shows the cited page: after a login, sites go on to their start page or ask for one more step, and nothing of that may be stored for the page. Otherwise the person clicks in the panel that `capture_panel.js` shows in the tab. Then exactly the document in which they clicked is captured, or nothing. A person may also be quicker than a page loads: from their first click on, its tab counts as theirs (`Tab.used`). Do not add clever exceptions: each earlier one led to wrong evidence.
 - `read_files()`: the capture that a PDF, a saved page, or pictures hold. A saved page comes from a website and is opened on the person's computer, so it is always rendered as MHTML, in which Chrome runs no script and loads nothing from outside the file.
 
 ### review_app/ — The App of `mind2web2 review`
 See `review_app/CLAUDE.md`.
+
+### thumbnails.py — Small Pictures of Pages
+`top_of_page()` draws the top of a page for the app and the report, and `write_sheets()` puts many on a sheet, so that a coding agent can look over a whole cache in a few pictures (`mind2web2 pages list --images`).
 
 ### submission.py, results.py, metrics.py, report.py — Submissions, Results, Metrics, Report
 - `submission.py`: the answers layout (`<agent>/<task_id>/answer_<k>.md` with k = 1, 2, 3, ..., optional `answer_<k>.meta.json`), task lists (CSV with a `task_id` column, text file, or eval-script directory), and `validate_submission()`
