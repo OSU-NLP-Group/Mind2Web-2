@@ -120,8 +120,8 @@ def outcome(capture) -> dict:
             "error": capture.error.split(":")[0] if capture.error else None}
 
 
-async def capture_all(urls: dict[str, str]) -> dict:
-    async with BatchBrowserManager(max_retries=1, max_concurrent_pages=6,
+async def capture_all(urls: dict[str, str], attempts: int = 1) -> dict:
+    async with BatchBrowserManager(max_retries=attempts, max_concurrent_pages=6,
                                    page_timeout=60, navigation_timeout=NAVIGATION_TIMEOUT) as browser:
         results = await asyncio.gather(*(browser.capture(url, LOGGER) for url in urls.values()))
     return dict(zip(urls, results))
@@ -192,6 +192,13 @@ def test_a_url_that_serves_a_pdf_gives_the_file_whichever_way_it_is_served(captu
     assert {captures[name].final_url for name in ("/paper-link", "/paper-by-script", "/paper-after-a-while")} == {direct}
     in_a_frame = captures["/paper-in-a-frame"]
     assert (in_a_frame.pdf, in_a_frame.text) == (None, "# About the paper\n")
+
+
+def test_a_pdf_that_breaks_off_is_requested_again(chromium):
+    responses = iter([Route(body=PDF, headers=PDF_TYPE, breaks_off=True), Route(body=PDF, headers=PDF_TYPE)])
+    with LocalSite({"/paper": Route(respond=lambda handler: next(responses))}) as site:
+        [capture] = asyncio.run(capture_all({"/paper": site.url("/paper")}, attempts=2)).values()
+    assert capture.pdf == PDF
 
 
 def test_a_pdf_that_is_too_large_is_a_failure(monkeypatch, chromium):

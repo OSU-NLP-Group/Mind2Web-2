@@ -277,12 +277,12 @@ class BatchBrowserManager:
     At most ``max_concurrent_pages`` captures run at once; the others wait for
     a slot.  Each attempt gets a fresh browser context and is bounded by
     ``page_timeout`` seconds, counted from when it gets its slot, so waiting
-    in the queue never uses up a URL's time.  An attempt that times out or
-    raises is retried up to ``max_retries`` attempts in total, and the
-    browser is restarted if it disconnected; an attempt during which the
-    browser disconnected is repeated once without counting, since another
-    page may have crashed the shared browser.  These outcomes are reported
-    without retrying:
+    in the queue never uses up a URL's time.  An attempt that times out,
+    raises, or gets only a part of a file is retried up to ``max_retries``
+    attempts in total, and the browser is restarted if it disconnected; an
+    attempt during which the browser disconnected is repeated once without
+    counting, since another page may have crashed the shared browser.  These
+    outcomes are reported without retrying:
 
     * the page did not load (DNS or connection errors, a file other than a PDF,
       no HTML received within ``navigation_timeout``);
@@ -335,7 +335,7 @@ class BatchBrowserManager:
     async def _capture_with(self, browser: _SharedBrowser, url: str, logger: Logger) -> Capture:
         async with browser.slots:
             logger.info(f"Capturing {url}")
-            error = "not attempted"
+            failure = Capture(error="not attempted")
             attempt, repeated = 1, False
             while attempt <= self.max_retries:
                 running = await browser.running()
@@ -343,11 +343,14 @@ class BatchBrowserManager:
                 try:
                     async with asyncio.timeout(self.page_timeout):
                         context = await running.new_context(**browser.context_options)
-                        return await self._capture_in(context, url, logger)
+                        capture = await self._capture_in(context, url, logger)
+                    if capture.error != FILE_INCOMPLETE:
+                        return capture
+                    failure = capture
                 except TimeoutError:
-                    error = f"timed out after {self.page_timeout:.0f}s"
+                    failure = Capture(error=f"timed out after {self.page_timeout:.0f}s")
                 except Exception as e:
-                    error = f"{type(e).__name__}: {e}".splitlines()[0]
+                    failure = Capture(error=f"{type(e).__name__}: {e}".splitlines()[0])
                 finally:
                     if context is not None:  # outside the timeout, so that closing cannot discard a finished capture
                         try:
@@ -357,11 +360,11 @@ class BatchBrowserManager:
                 if not running.is_connected() and not repeated:  # it failed, possibly because of another page
                     repeated = True
                     logger.warning(f"Attempt {attempt}/{self.max_retries} for {url} is repeated "
-                                   f"because the browser disconnected: {error}")
+                                   f"because the browser disconnected: {failure.error}")
                     continue
-                logger.warning(f"Attempt {attempt}/{self.max_retries} failed for {url}: {error}")
+                logger.warning(f"Attempt {attempt}/{self.max_retries} failed for {url}: {failure.error}")
                 attempt += 1
-            return Capture(error=error)
+            return failure
 
     async def _capture_in(self, context: BrowserContext, url: str, logger: Logger) -> Capture:
         """Open ``url`` in a new page of ``context`` and capture it; the caller closes ``context``."""
