@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shlex
 from urllib.parse import urlsplit
 
 import pytest
@@ -126,7 +127,7 @@ def test_a_page_none_of_whose_spellings_can_be_captured_gets_one_failure_record(
 
 
 def test_the_crawl_captures_the_pages_that_only_the_cache_lists(tmp_path):
-    """The Cache Manager adds pages as pending, and evaluation records failures for the pages it captures live."""
+    """A person can add pages, which are pending, and evaluation records failures for the pages it captures live."""
     cited, asked_for, failed = (f"https://docs.test/{name}" for name in ("cited", "Asked-For", "Seen-In-Evaluation"))
     write_answers(tmp_path, [f"Source: {cited}"])
     cache = task_cache(tmp_path)
@@ -209,9 +210,11 @@ def test_cache_command_stores_pages_and_reports_outcomes(tmp_path, monkeypatch, 
     assert run_cache(tmp_path, "--max-pages", "2") == 0
     out = capsys.readouterr().out
     assert task_row(out) == [2, 0, 0, 1, 0, 1, 0]
-    assert "1 URLs could not be captured" in out
+    assert "The judge cannot use 1 of the 2 cited pages" in out
+    [command] = re.findall(r"^  uv run mind2web2 (pages capture .*?) +#", out, re.M)
+    assert cli.build_parser().parse_args(shlex.split(command)).cache_dir == tmp_path / "cache"
     browser = StubBrowser.instances[-1]
-    assert (browser.kwargs["max_concurrent_pages"], browser.kwargs["headless"], browser.stopped) == (2, True, 1)
+    assert (browser.kwargs["max_concurrent_pages"], browser.stopped) == (2, 1)
 
     assert run_cache(tmp_path) == 0  # a second crawl reuses the cache and the failure record
     assert task_row(capsys.readouterr().out) == [2, 1, 1, 0, 0, 0, 0]

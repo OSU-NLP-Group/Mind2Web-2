@@ -80,6 +80,9 @@ _MISSING = _wording(
     r"(?:page|listing|item|article|profile) (?:does not|doesn.t|no longer) exists?",
     r"(?:is|are) (?:no longer available|not available anymore)",
 )
+# The first heading of a page that does not exist; it is enough, however long the page is
+_HEADING = re.compile(r"^#+ +(.+)$", re.MULTILINE)
+_MISSING_HEADING = _wording(r"(?:error )?404(?: error)?", r"(?:404\W+)?(?:(?:the |this )?page (?:was |could )?not (?:be )?found|not found)")
 _LOGIN_PATH = re.compile(r"/(?:log-?in|sign-?in|authwall|sso|auth)(?:[/._?-]|$)", re.IGNORECASE)
 _IMAGE_PATH = re.compile(r"\.(?:avif|gif|jpe?g|png|svg|webp)$", re.IGNORECASE)
 
@@ -87,6 +90,9 @@ _IMAGE_PATH = re.compile(r"\.(?:avif|gif|jpe?g|png|svg|webp)$", re.IGNORECASE)
 def find_in_page(text: str, url: str, final_url: str = "", title: str = "", status: Optional[int] = None
                  ) -> Optional[Finding]:
     """What the text of a web page, opened at ``url`` and shown at ``final_url``, tells about it."""
+    heading = _HEADING.search(text)
+    if heading is not None and _MISSING_HEADING.fullmatch(heading[1].strip(" .!*")):
+        return Finding("missing", "The site says that the page does not exist")
     text = " ".join(text.split())
     if len(text) >= SHORT_PAGE_CHARS:
         return None

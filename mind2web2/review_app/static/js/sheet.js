@@ -163,9 +163,11 @@ export function Sheet({ sections }) {
     addEventListener("tilesize", look);
     return () => { watch.disconnect(); removeEventListener("tilesize", look); };
   }, [!sections.length]);
-  useEffect(() => { // back at the sheet: where the person left it
-    if (!state.open) document.getElementById(`tile-${state.current}`)?.focus({ preventScroll: true });
-    if (!state.open) document.getElementById(`tile-${state.current}`)?.scrollIntoView({ block: "nearest" });
+  useLayoutEffect(() => { // back at the sheet: where the person left it
+    if (state.open) return;
+    const tile = document.getElementById(`tile-${state.current}`);
+    tile?.focus({ preventScroll: true });
+    tile?.scrollIntoView({ block: "nearest" });
   }, [state.open]);
   if (!sections.length) return html`<main class="sheet"><${Nothing} /></main>`;
   return html`

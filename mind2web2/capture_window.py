@@ -303,7 +303,8 @@ class CaptureWindow:
                 if "DISPLAY" in message or "Missing X server" in message:
                     raise WindowError("This computer has no display to open a window on. Copy the answers and the "
                                       "cache to a computer that has one, and capture the pages there.") from exc
-                raise WindowError(f"The browser window could not be opened: {message.splitlines()[0]}") from exc
+                reason = message.splitlines()[0].removeprefix("BrowserType.launch_persistent_context: ")
+                raise WindowError(f"The browser window could not be opened: {reason}") from exc
         raise WindowError(f"No browser is installed. Install Google Chrome, or run: {INSTALL_BROWSER}")
 
     async def _new_tab(self) -> Tab:

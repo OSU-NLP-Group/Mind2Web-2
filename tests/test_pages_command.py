@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 
 import pytest
 
 from judging import pdf_bytes, png
+from local_site import LocalSite, Route
+from mind2web2 import capture_window
+from mind2web2.capture_window import CaptureWindow
 from mind2web2.cli import main
 from mind2web2.cli import pages as pages_command
+from mind2web2.utils import page_info_retrieval
 from mind2web2.utils.cache_filesys import CacheFileSys
 from mind2web2.utils.page_info_retrieval import Capture
 
@@ -81,7 +86,8 @@ def test_show_tells_what_was_captured_and_what_cites_it(command, data, ids, cach
     assert [path.rsplit("/", 1)[1] for path in page["pictures"]] == [f"{ids[A]}-01.jpg", f"{ids[A]}-02.jpg"]
     assert (tmp_path / "pictures" / f"{ids[A]}-02.jpg").read_bytes().startswith(b"\xff\xd8")
     assert page["passages"] == [{"answer": 1, "line": 2, "above": ["Clubs"], "text": f"The first is {A} and the second [1]."}]
-    assert page["text"].startswith("The content of page a. ")
+    assert page["text"].startswith("The content of page a. ") and (len(page["text"]), page["text_length"]) == (1500, 2299)
+    assert len(data("show", A, "--text")["text"]) == 2299
     assert data("show", B)["text"] is None
 
 
@@ -113,6 +119,23 @@ def test_capture_tries_the_pages_that_need_attention_again(command, data, ids, c
     assert command("capture", C) == (0, f"ready     {ids[C]}  {C}\nCaptured 1 page; none needs attention any more.\n")
     command("accept", B)
     assert command("capture") == (0, "No page needs attention.\n") and data("capture") == []
+
+
+def test_capture_in_a_window_reports_what_waited_for_a_person(command, data, tmp_path, monkeypatch, chromium):
+    monkeypatch.setenv(capture_window.PROFILE_VARIABLE, str(tmp_path / "profile"))
+    monkeypatch.setattr(pages_command, "CaptureWindow",
+                        partial(CaptureWindow, headless=True, channels=("chromium",)))
+    for name in ("TEXT_SECONDS", "IMAGE_SECONDS"):  # what the local pages show, they show at once
+        monkeypatch.setattr(page_info_retrieval, name, 0.5)
+    with LocalSite({"/open": Route(body=b"<h1>The content</h1>"),
+                    "/closed": Route(403, b"<title>Are you a robot?</title>Verify that you are a person")}) as site:
+        (tmp_path / "answers" / "agent" / "task" / "answer_1.md").write_text(f"{site.url('/open')} {site.url('/closed')}")
+        opened, closed = (data("show", site.url(path))["id"] for path in ("/open", "/closed"))
+        status, text = command("capture", opened, closed, "--window", "--wait", "1")
+        assert status == 1
+        assert f"stored    {opened}  " in text and f"waiting   {closed}  " in text and f"failed    {closed}  " in text
+        assert "1 of 2 pages still needs attention. Each waited 1 seconds for a person" in text
+        assert [data("show", page)["status"] for page in (opened, closed)] == ["ready", "refused"]
 
 
 def test_decisions_about_pages(command, data, ids):

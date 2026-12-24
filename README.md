@@ -109,15 +109,17 @@ uv run mind2web2 cache <agent_name>
 
 This stores every page that the answers cite, so that the judge sees it as it was when your agent answered. Run it soon after you have collected the answers.
 
-Some pages show a CAPTCHA, need a login, or refuse automated browsers. The **[Cache Manager](cache_manager_web/README.md)** lists them, and captures them in your own Chrome:
+Some pages show a CAPTCHA, need a login, or refuse automated browsers. This opens an app that shows them, and that captures them in a window of Chrome, where you can help:
 
 ```bash
-uv run python cache_manager_web/run.py <agent_name>
+uv run mind2web2 review <agent_name>
 ```
 
 <div align="center">
-  <img src="./assets/cache_manager_ui.png" alt="The Cache Manager" width="900"/>
+  <img src="./assets/review_sheet.jpg" alt="The app with the pages that an agent's answers cite" width="900"/>
 </div>
+
+Scripts and coding agents can do the same with `mind2web2 pages`. [docs/page-review.md](docs/page-review.md) explains both.
 
 ### 4. Evaluate
 

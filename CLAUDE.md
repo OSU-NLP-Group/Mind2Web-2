@@ -4,7 +4,7 @@ A benchmark for agentic search systems. An agent answers a task in Markdown and 
 
 Paper: "Mind2Web 2: Evaluating Agentic Search with Agent-as-a-Judge" (NeurIPS'25 D&B)
 
-Read `README.md` for the steps of an evaluation, `docs/evaluation.md` for their rules and options, and `docs/development.md` for the tests.
+Read `README.md` for the steps of an evaluation, `docs/evaluation.md` for their rules and options, `docs/page-review.md` for getting the captured pages right, and `docs/development.md` for the tests.
 
 ## Layout
 
@@ -17,17 +17,21 @@ mind2web2/                   # Core Python package
 ├── verification_tree.py     # VerificationNode: the rubric tree, and how scores combine
 ├── eval_runner.py           # Evaluates the answers to one task or several
 ├── crawl.py                 # Finds the pages that answers cite, and captures them into the cache
+├── review.py                # The captured pages, what is wrong with them, and what is decided about them
+├── citations.py             # Where an answer cites its pages
+├── capture_window.py        # Captures pages in a visible browser, where a person can help
+├── capture_files.py         # Reads captures that were made in another browser
+├── review_app/              # The app in which a person reviews the captured pages
 ├── submission.py            # Layout of the answers, task lists, validation
 ├── results.py               # Layout of the results
 ├── metrics.py               # The metrics of the paper and the leaderboard
 ├── report.py                # HTML report of an agent's results
 ├── harness.py               # HarnessError: failures of the environment, which leave an answer unscored
-├── cli/                     # The `mind2web2` command (validate, cache, evaluate, metrics, report)
+├── cli/                     # The `mind2web2` command (validate, cache, review, pages, evaluate, metrics, report)
 ├── api_tools/               # Services that eval scripts ask (Google Maps)
 ├── llm_client/              # The judge's client: model, prices, retries, prompt caching
 └── utils/                   # The page cache, the browser, PDFs, URLs, logs
 
-cache_manager_web/           # Cache Manager: web page and Chrome extension for capturing pages by hand
 eval_scripts/dev_set/        # Eval scripts of the public dev set (all scripts: Hugging Face dataset)
 tests/                       # Test suite; needs no API key and no network access
 
@@ -66,6 +70,8 @@ uv run pytest -q
 
 uv run mind2web2 validate example
 uv run mind2web2 cache example                     # needs no API key
+uv run mind2web2 pages list example                # the captured pages that need attention
+uv run mind2web2 review example                    # the same in an app, for a person
 uv run mind2web2 evaluate example                  # needs OPENAI_API_KEY
 uv run mind2web2 metrics example
 uv run mind2web2 report example

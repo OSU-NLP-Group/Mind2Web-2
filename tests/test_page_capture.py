@@ -6,7 +6,6 @@ import gzip
 import io
 import logging
 import re
-from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -228,12 +227,6 @@ def test_a_refused_page_is_requested_by_every_kind_of_browser(site_and_captures)
     for path in ("/refuses-ordinary-browsers", "/forbidden-without-a-page"):
         languages = [headers["Accept-Language"] for requested, headers in site.requests if requested == path]
         assert languages == ["en-US,en;q=0.9", "en-US,en;q=0.9", "en-US"]
-
-
-def test_the_extension_reads_a_page_with_the_same_scripts():
-    extension = Path(__file__).parents[1] / "cache_manager_web" / "extension" / "background.js"
-    for script in (page_info_retrieval._SCROLL_TO, page_info_retrieval._PAGE_HTML):
-        assert script in extension.read_text(encoding="utf-8")
 
 
 def test_a_capture_reports_the_url_it_ended_at(captures):

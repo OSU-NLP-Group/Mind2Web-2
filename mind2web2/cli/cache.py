@@ -6,15 +6,15 @@ regular expression, and every page is stored in
 several answers cite is captured once, and when that fails, the other
 spellings of its URL are tried.  Pages that are already cached are skipped, and
 so are pages whose capture failed before, unless ``--retry-failed``.  Pages
-that a person added or reset in the Cache Manager (``cache_manager_web/``) are
+that were added with ``mind2web2 review`` or ``mind2web2 pages add`` are
 captured too.  Selected tasks without ``answer_<k>.md`` files are skipped.  All
 tasks share one browser with at most ``--max-pages`` pages open.  A cited URL
 that the crawl did not find is captured by ``mind2web2 evaluate`` when a check
 needs it.
 
 The command prints one line per task with the number of its pages and how many
-of them ended in each outcome.  The Cache Manager lists the failed ones for
-review.  Exits with status 1 when no selected task has answers, the task list
+of them ended in each outcome, and then how to fix the pages that the judge
+cannot use.  Exits with status 1 when no selected task has answers, the task list
 cannot be read, the browser cannot be started, a task's answers or cache cannot
 be read, or a URL raised an unexpected error; and 0 otherwise, including when
 captures failed.
@@ -40,7 +40,7 @@ def register(subparsers) -> None:
         "cache", help="Store the webpages cited in an agent's answers.",
         description="Find the URLs in an agent's answers and store every page (text and screenshot, "
                     "or the PDF) in <cache-dir>/<agent>/<task_id>/, so that evaluation reads them from "
-                    "disk. Failed captures are recorded for review in the Cache Manager.",
+                    "disk. 'mind2web2 review' shows what was captured, and helps with the pages that failed.",
     )
     _common.add_agent(parser)
     _common.add_answers_dir(parser)
@@ -55,7 +55,6 @@ def register(subparsers) -> None:
                         help="Capture attempts per page when an attempt raises or times out (default: %(default)s).")
     parser.add_argument("--retry-failed", action="store_true",
                         help="Crawl URLs whose capture failed in an earlier crawl again.")
-    parser.add_argument("--headed", action="store_true", help="Show the browser's window.")
     parser.set_defaults(run=run)
 
 
@@ -89,16 +88,14 @@ def run(args: argparse.Namespace) -> int:
         close_run_logging()
 
     print(_format_reports(reports))
-    failed = sum(r.outcomes["failed"] + r.outcomes["blocked"] for r in reports)
-    if failed:
-        print(f"{failed} URLs could not be captured; review them with the Cache Manager: "
-              f"uv run python cache_manager_web/run.py {args.agent}")
+    if advice := _common.advice_on_pages(args, task_ids):
+        print(f"\n{advice}")
     return 1 if any(r.error or r.outcomes["error"] for r in reports) else 0
 
 
 async def _crawl(args: argparse.Namespace, task_ids, logger) -> list[TaskCrawl]:
-    async with BatchBrowserManager(headless=not args.headed, max_concurrent_pages=args.max_pages,
-                                   max_retries=args.attempts, page_timeout=args.page_timeout) as browser:
+    async with BatchBrowserManager(max_concurrent_pages=args.max_pages, max_retries=args.attempts,
+                                   page_timeout=args.page_timeout) as browser:
         return await cache_answers(args.agent, task_ids, answers_root=args.answers_dir, cache_root=args.cache_dir,
                                    browser=browser, logger=logger, retry_failed=args.retry_failed)
 

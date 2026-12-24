@@ -12,10 +12,10 @@
 spelling of the page's URL shares (:func:`~mind2web2.utils.url_tools.page_key`).
 Content files are named by a digest of the page's content.
 
-The crawler, evaluation runs, and the Cache Manager can work on one task at the
-same time.  A change is applied to the index as it is on disk, under a lock,
-and replaces the file atomically, and a lookup reads the index again if it has
-changed since.
+The crawler, evaluation runs, and people who review the pages can work on one
+task at the same time.  A change is applied to the index as it is on disk,
+under a lock, and replaces the file atomically, and a lookup reads the index
+again if it has changed since.
 """
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ class Entry:
     attempts: int = 0
     """How many captures have failed in a row."""
     review: str = ""
-    """What a person decided about this capture in the Cache Manager; evaluation ignores it."""
+    """What a person decided about this capture (see :mod:`mind2web2.review`); evaluation ignores it."""
 
     @property
     def stored(self) -> bool:

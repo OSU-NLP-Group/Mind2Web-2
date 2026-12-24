@@ -138,7 +138,8 @@ function Unexposed({ page }) {
       <h2>${accepted ? "Kept without a capture" : LABELS[page.status]}</h2>
       ${!accepted && page.status !== "pending" && html`
         <p>${reasonOf(page)}. ${page.attempts > 1 ? `Tried ${page.attempts} times, the last time on` : "Tried on"} ${when(page.time)}.</p>`}
-      <p>The judge cannot see this page. Until it is captured, the checks that need it fail, whether the answer is right or not.</p>
+      <p>${page.status === "pending" ? "The evaluation tries to capture this page when a check needs it. Capture it now to see whether that works."
+        : "The judge cannot see this page. Until it is captured, the checks that need it fail, whether the answer is right or not."}</p>
       <p>You can also open the page in any browser, save it as PDF or MHTML, and drop the file here. A picture of it does as well.</p>
       <${StoreFile} page=${page} />
     </div>`;

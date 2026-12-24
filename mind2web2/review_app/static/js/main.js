@@ -72,8 +72,8 @@ function Header({ shown }) {
 /** What needs to be known in the sheet and at an open page alike: captures under way, and a server that is gone. */
 function Situation() {
   if (!state.connected) {
-    return html`<div class="situation gone" role="alert">The app is not running any more. Start it again with
-      <code>uv run mind2web2 review ${state.agent}</code> and this page goes on by itself.</div>`;
+    return html`<div class="situation gone" role="alert">The app is not running any more. Start it again, and this page goes on by itself:${" "}
+      <code>uv run mind2web2 review ${state.agent}</code></div>`;
   }
   const problems = (state.tasks ?? []).filter((task) => task.problem);
   if (problems.length) return html`<div class="situation gone" role="alert">${problems.map((task) => html`<p>${task.id}: ${task.problem}</p>`)}</div>`;
@@ -134,6 +134,17 @@ function AddPage({ task }) {
 
 // ---------------------------------------------------------------- the keyboard
 
+/** Go to the search field at once: what is typed next must not be taken for shortcuts. */
+function search() {
+  if (state.open) closePage();
+  if (state.selected.size) set({ selected: new Set() }); // which hides the field
+  Promise.resolve().then(() => { // the field is drawn by now
+    const field = document.querySelector(".search input");
+    field?.focus();
+    field?.select();
+  });
+}
+
 function pressed(event, sections) {
   const typing = event.target.closest?.("input:not([type=range]), select, textarea");
   if (state.dialog || event.altKey) return false;
@@ -171,7 +182,7 @@ function pressed(event, sections) {
     z: undoLast,
     o: () => page && webUrl(page) && window.open(webUrl(page), "_blank", "noreferrer"),
     t: () => state.open && set({ asText: !state.asText }),
-    "/": () => { if (state.open) closePage(); requestAnimationFrame(() => document.querySelector(".search input")?.focus()); },
+    "/": search,
     "?": () => set({ dialog: { name: "keys" } }),
     Escape: () => (state.open ? closePage() : set({ selected: new Set() })),
     ...(state.open ? {

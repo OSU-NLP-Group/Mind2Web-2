@@ -39,6 +39,18 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 - `capture_page()`: captures a page in the browser, trying one spelling after another, and stores it (text and screenshot, or the PDF) or the reason of the failure. Live captures during an evaluation use it too
 - `cache_answers()`: captures the cited and the pending pages of many tasks through one browser, and tries what failed once more at the end; returns a `TaskCrawl` per task
 
+### review.py, citations.py — The Captured Pages, for Whoever Checks Them
+- `AgentPages(agent, cache_dir, answers_dir)`: the pages of an agent (`CapturedPage`) with what seems wrong with them (`Finding`), the passages that cite them, and the changes that a person or an agent makes. The app and `mind2web2 pages` do everything through it, so they agree. It keeps no state of its own: all of it is in the tasks' caches.
+- `find_in_page()` tells by the text of a page whether it is a bot check, a login, or an error. Only short pages are searched, since articles use the same words. It decides what a person has to look at and when a tab of the window is captured, but never affects a score.
+- `read_answer()` gives an answer without its markup, and `passages()` the lines that cite a page, also through a list of references.
+
+### capture_window.py, capture_files.py — Captures with the Help of a Person
+- `CaptureWindow`: opens pages in tabs of a visible browser with a profile of its own. A page that shows its content is captured at once, with the crawler's `Tab`; one that asks for a person waits for them. Pages of one site wait for its first one, so that a check has to be passed only once.
+- `read_files()`: the capture that a PDF, a saved page, or pictures hold.
+
+### review_app/ — The App of `mind2web2 review`
+See `review_app/CLAUDE.md`.
+
 ### submission.py, results.py, metrics.py, report.py — Submissions, Results, Metrics, Report
 - `submission.py`: the answers layout (`<agent>/<task_id>/answer_<k>.md` with k = 1, 2, 3, ..., optional `answer_<k>.meta.json`), task lists (CSV with a `task_id` column, text file, or eval-script directory), and `validate_submission()`
 - `results.py`: the results layout (`<results>/<agent>/<task_id>/answer_<k>/results/<timestamp>_answer_<k>.md.json`) and lookup of an answer's latest result
@@ -46,7 +58,7 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 - `report.py`: `write_report()` renders an agent's results as one self-contained HTML page (`<results>/<agent>/report.html`): the saved metrics and charts (inline SVG), every task's score in every run, and for each answer its failed checks first, then its rubric tree with the evidence of its checks next to the answer text. With `cache_root`, failed page checks show a thumbnail of the cached screenshot (`Thumbnails`: one SVG symbol per page, within a size budget); the cache is only read. All text from answers and the judge is escaped, only http(s) URLs become links, and a Content Security Policy with a per-report nonce admits only the page's own script
 
 ### cli/ — The `mind2web2` Command
-One module per subcommand (`validate`, `cache`, `evaluate`, `metrics`, `report`); each defines `register(subparsers)` and `run(args) -> int`. Shared options live in `cli/_common.py`.
+One module per subcommand (`validate`, `cache`, `review`, `pages`, `evaluate`, `metrics`, `report`); each defines `register(subparsers)` and `run(args) -> int`. Shared options live in `cli/_common.py`.
 
 ## Data Flow
 

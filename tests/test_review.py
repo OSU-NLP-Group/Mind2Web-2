@@ -138,6 +138,10 @@ CONTENT = "Ordinary content of a page. "
     ("This site can’t be reached", "error"),
     ("Oops! 404 - Page not found. Something went wrong.", "missing"),
     ("The page you are looking for doesn't exist", "missing"),
+    ("[Home](/)\n# Page Not Found\nOops!\n" + "## Your privacy choices\nWe use cookies. " * 200, "missing"),
+    ("# **404**\n" + "All about us. " * 300, "missing"),
+    ("# 404 Media\n" + "The latest news. " * 300, None),
+    ("# News\n" + "The latest news. " * 300 + "\n# Not found", None),
     ("We can’t seem to find the page you’re looking for. Something went wrong.", "missing"),
     (CONTENT * 200 + "Access denied. Please log in. 404 not found.", None),  # an article that uses the words
     ("Contact us. This site is protected by reCAPTCHA and the Google Privacy Policy applies.", None),

@@ -414,7 +414,7 @@ def serve(cache_dir: Path, answers_dir: Path, start: str, host: str = "127.0.0.1
     url = f"http://{address}:{listening.getsockname()[1]}"
 
     def started() -> None:
-        print(f"Page review of {start} at {url}\nPress Ctrl+C to stop it.", flush=True)
+        print(f"The app is at {url}\nPress Ctrl+C to stop it.", flush=True)
         if open_browser:
             webbrowser.open(url)
 

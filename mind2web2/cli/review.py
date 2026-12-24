@@ -5,6 +5,7 @@ import argparse
 import sys
 
 from . import _common
+from ..review import agent_names
 
 
 def register(subparsers) -> None:
@@ -13,7 +14,8 @@ def register(subparsers) -> None:
         description="Open an app in the browser that shows the pages an agent's answers cite as they were captured, "
                     "those with a problem first, and that captures them again in a window of Google Chrome, where you "
                     "can pass checks and log in. 'mind2web2 pages' does the same from the command line.")
-    _common.add_agent(parser)
+    parser.add_argument("agent", nargs="?", default="",
+                        help="Agent whose pages to show first; the app can switch to any other. Default: the first one.")
     _common.add_cache_dir(parser)
     _common.add_answers_dir(parser)
     parser.add_argument("--port", type=_common.positive_int, default=None,
@@ -28,7 +30,12 @@ def register(subparsers) -> None:
 def run(args: argparse.Namespace) -> int:
     from ..review_app.server import serve  # the web framework takes a while to import, and no other command needs it
 
-    if not _common.agent_exists(args):
+    if args.agent and not _common.agent_exists(args):
+        return 1
+    if not agent_names(args.cache_dir, args.answers_dir):
+        print(f"No agent has answers in {args.answers_dir} or a cache in {args.cache_dir}. "
+              f"Run the command in the folder that holds them, or name them with --answers-dir and --cache-dir.",
+              file=sys.stderr)
         return 1
     try:
         serve(args.cache_dir, args.answers_dir, args.agent, args.host, args.port, open_browser=not args.no_browser)

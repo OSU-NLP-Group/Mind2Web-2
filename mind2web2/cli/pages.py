@@ -30,13 +30,16 @@ from ..utils.page_info_retrieval import BatchBrowserManager, BrowserNotInstalled
 
 logger = logging.getLogger(__name__)
 
+BEGINNING = 1500
+"""How many characters of a page's text ``show`` prints without ``--text``."""
+
 WORKFLOW = """\
 to fix the pages of an agent:
   mind2web2 pages list my_agent                       the pages that need attention, with their IDs
   mind2web2 pages capture my_agent                    try all of them again
   mind2web2 pages capture my_agent --window           the rest in a browser window, where a person can pass checks
   mind2web2 pages show my_agent 1a2b3c4d              what was captured, and which passages cite the page
-  mind2web2 pages accept my_agent 1a2b3c4d            keep a page as it is
+  mind2web2 pages accept my_agent 1a2b3c4d            keep a page as it is, for example if nobody can open it
 """
 
 
@@ -144,6 +147,8 @@ def _show(args: argparse.Namespace, pages: AgentPages) -> int:
     page = _one(pages.find(args.page, args.tasks))
     entry, cited = page.entry, pages.passages(page)
     view = (read_page(pages.cache(page.task_id), page.url, entry, EvaluatorConfig(), logger) if entry.stored else None)
+    text = view.text.strip() if view is not None else ""
+    part = text if args.text or len(text) <= BEGINNING else text[:BEGINNING]
     pictures = []
     if view is not None and args.images is not None:
         args.images.mkdir(parents=True, exist_ok=True)
@@ -154,7 +159,7 @@ def _show(args: argparse.Namespace, pages: AgentPages) -> int:
         _print_json({**_as_dict(page, pages), "pictures": [str(path) for path in pictures],
                      "passages": [{"answer": run, "line": passage.line.number, "above": passage.above,
                                    "text": passage.line.text} for run, found in cited.items() for passage in found],
-                     "text": view.text if view is not None else None})
+                     "text": part if view is not None else None, "text_length": len(text)})
         return 0
     facts = {"Page": page.id, "Task": page.task_id, "URL": page.url, "Led to": entry.final_url,
              "Status": page.status + (f" ({page.finding.message})" if page.finding else ""),
@@ -170,8 +175,6 @@ def _show(args: argparse.Namespace, pages: AgentPages) -> int:
     if not cited:
         print("\nNo answer cites this page.")
     if view is not None:
-        text = view.text.strip()
-        part = text if args.text or len(text) <= 1500 else text[:1500]
         print(f"\nText ({len(text):,} characters" + (f", the first {len(part):,}; --text prints all" if part != text
                                                      else "") + f"):\n{part}")
     return 0

@@ -5,6 +5,10 @@ import asyncio
 import io
 import json
 import logging
+import signal
+import subprocess
+import sys
+import urllib.request
 from contextlib import asynccontextmanager
 
 import pytest
@@ -16,6 +20,7 @@ from PIL import Image
 from judging import pdf_bytes, png
 from local_site import LocalSite, Route
 from mind2web2 import capture_window
+from mind2web2.cli import main
 from mind2web2.review_app.server import create_app
 from mind2web2.utils import page_info_retrieval
 from mind2web2.utils.cache_filesys import CacheFileSys
@@ -199,6 +204,29 @@ def test_a_server_on_every_interface_answers_for_ip_addresses_but_no_other_names
         assert TestClient(app).get("/api/agents", headers={"Host": host}).status_code == status, host
 
 
+def test_the_command_serves_the_app_until_it_is_interrupted(tmp_path, cache):
+    command = [sys.executable, "-c", "from mind2web2.cli import main; raise SystemExit(main())", "review", "--no-browser",
+               "--cache-dir", str(tmp_path / "cache"), "--answers-dir", str(tmp_path / "answers")]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+        try:
+            address = process.stdout.readline().removeprefix("The app is at ").strip()
+            assert process.stdout.readline() == "Press Ctrl+C to stop it.\n"
+            with urllib.request.urlopen(f"{address}/api/agents", timeout=10) as response:
+                assert json.load(response) == {"agents": ["agent"], "start": "agent"}
+        finally:
+            process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=20)
+    assert (process.returncode, output) == (0, "")
+
+
+def test_the_command_says_which_agents_there_are(tmp_path, cache, capsys):
+    folders = ("--cache-dir", str(tmp_path / "cache"), "--answers-dir", str(tmp_path / "answers"))
+    assert main(["review", "nobody", *folders]) == 1
+    assert "No agent 'nobody'" in (error := capsys.readouterr().err) and error.endswith("Agents: agent\n")
+    assert main(["review", "--cache-dir", str(tmp_path / "x"), "--answers-dir", str(tmp_path / "y")]) == 1
+    assert "No agent has answers in" in capsys.readouterr().err
+
+
 # ------------------------------------------------------------------ the app in the browser
 
 
@@ -251,6 +279,12 @@ def test_the_sheet_starts_with_what_needs_attention(in_browser):
         await page.keyboard.press("/")
         await page.keyboard.type("d.example")
         await expect(page.locator(".tile")).to_have_count(1)
+        for _ in range(2):  # to the page that was found, and into it
+            await page.keyboard.press("Enter")
+        await expect(page.locator(".about h1")).to_have_text("d.example.com/page")
+        await page.keyboard.press("/")
+        await page.keyboard.type("jazz")
+        await expect(page.locator(".nothing")).to_contain_text("No page or task matches “jazz”")
     in_browser(steps)
 
 

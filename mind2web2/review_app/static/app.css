@@ -193,7 +193,7 @@ progress::-moz-progress-bar { border-radius: 3px; background: currentColor; }
 .sheet section:hover header .plain, .sheet header .plain:focus-visible { opacity: 1; }
 
 .tile { display: block; min-width: 0; font-stretch: var(--narrow); text-decoration: none; outline: 0; scroll-margin: 64px 0 40px; }
-.frame { position: relative; display: block; aspect-ratio: 4 / 5; background: var(--paper); box-shadow: 0 0 0 1px light-dark(#0000001f, #00000066); }
+.frame { position: relative; display: block; aspect-ratio: 4 / 5; container-type: inline-size; background: var(--paper); box-shadow: 0 0 0 1px light-dark(#0000001f, #00000066); }
 .frame img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
 .tile .site, .tile .path { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile .site { margin-top: 9px; font-weight: 640; }
@@ -204,8 +204,13 @@ progress::-moz-progress-bar { border-radius: 3px; background: currentColor; }
 .unexposed { background: var(--unexposed); color: var(--on-unexposed); }
 .reason { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 6px; padding: 12px; overflow: hidden; font-size: 12.5px; line-height: 1.35; }
 .reason b { font-size: 15px; font-stretch: 92%; line-height: 1.2; }
-.reason span { color: #b9bec1; overflow-wrap: anywhere; }
-.reason q { margin-top: auto; color: #ffe159; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; quotes: none; display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 7; }
+.reason b { flex-shrink: 0; }
+.reason span, .reason q { display: -webkit-box; flex-shrink: 0; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.reason span { color: #b9bec1; }
+.reason q { margin-top: auto; color: #ffe159; font-size: 13px; line-height: 1.4; quotes: none; -webkit-line-clamp: 7; }
+@container (width < 190px) { .reason q { -webkit-line-clamp: 5; } }
+@container (width < 162px) { .reason q { -webkit-line-clamp: 4; } }
+@container (width < 143px) { .reason span { display: none; } .reason q { -webkit-line-clamp: 2; } }
 
 .word { position: absolute; inset: auto 0 0; padding: 6px 10px; font-size: 13px; font-weight: 600; line-height: 1.25; }
 .word.program { background: var(--program); color: var(--on-program); }
@@ -298,8 +303,9 @@ mark { padding: 1px 2px; background: var(--agent); color: inherit; box-decoratio
 .print > img { display: block; width: 100%; min-height: 200px; }
 .sheet-of-pdf { display: block; margin-bottom: 18px; }
 .writing { max-width: 860px; padding: 28px 34px; font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-.limit { position: absolute; right: 0; left: 0; border-top: 3px solid #14171a; }
-.limit span { position: absolute; top: 0; left: 0; padding: 5px 12px 6px; background: #14171a; color: #fff; font-weight: 560; }
+/* Covers the part of a long screenshot that the judge does not see */
+.limit { position: absolute; right: 0; bottom: 0; left: 0; background: color-mix(in srgb, var(--table) 80%, transparent); pointer-events: none; }
+.limit span { position: sticky; top: 0; display: inline-block; padding: 6px 13px 7px; background: var(--ink); color: var(--table); font-size: 14px; font-weight: 560; }
 .note { max-width: 1100px; margin: 0 auto 20px; font-size: 14px; }
 .print.unexposed { max-width: 640px; padding: 40px 44px 44px; font-size: 15px; line-height: 1.55; background: var(--unexposed); }
 .print.unexposed.waiting { background: var(--your-ground); }
@@ -327,7 +333,7 @@ mark { padding: 1px 2px; background: var(--agent); color: inherit; box-decoratio
 
 .notices { position: fixed; z-index: 10; bottom: 20px; left: 50%; display: flex; flex-direction: column; gap: 8px; align-items: center; width: max-content; max-width: min(640px, calc(100vw - 32px)); transform: translateX(-50%); }
 .loupe ~ .notices { bottom: 100px; }
-.notice { display: flex; align-items: center; gap: 12px; padding: 7px 8px 7px 16px; border-radius: 4px; background: light-dark(#14171a, #eceeee); color: light-dark(#f1f2f2, #14171a); font-size: 14px; box-shadow: 0 6px 24px #0004; animation: rise 0.16s ease-out; }
+.notice { display: flex; align-items: center; gap: 12px; padding: 7px 8px 7px 16px; border-radius: 4px; background: light-dark(#14171a, #eceeee); color: light-dark(#f1f2f2, #14171a); font-size: 14px; box-shadow: 0 0 0 1px #fff3, 0 6px 24px #0004; animation: rise 0.16s ease-out; }
 .notice span { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .notice.problem { background: light-dark(#a82c0c, #ff8d70); color: light-dark(#fff, #14171a); }
 .notice button { border-color: currentColor; background: none; color: inherit; }
