@@ -42,6 +42,7 @@ mind2web2 = "mind2web2.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "pytest-xdist>=3.8",
     "time-machine>=3.5.1",
 ]
 

@@ -662,12 +662,18 @@ def test_the_person_answers_what_a_site_asks_in_a_dialog(run_in_window, monkeypa
 @pytest.mark.parametrize("goes_on", [False, True])
 def test_the_next_tab_comes_to_the_front_unless_the_person_is_in_another_one(run_in_window, monkeypatch, goes_on):
     show, shown = CaptureWindow.show, []
+    read, gone_on = Tab.read, asyncio.Event()
 
     async def show_and_note(window, job):
         shown.append(job)
         await show(window, job)
 
+    async def read_once_the_person_has_gone_on(tab, **options):
+        await gone_on.wait()
+        return await read(tab, **options)
+
     monkeypatch.setattr(CaptureWindow, "show", show_and_note)
+    monkeypatch.setattr(Tab, "read", read_once_the_person_has_gone_on)
 
     async def steps(run):
         first, second, third = jobs = run.at_sites("/tabs", 3, by_hand=True)
@@ -677,6 +683,7 @@ def test_the_next_tab_comes_to_the_front_unless_the_person_is_in_another_one(run
         await page_of(first).click(CAPTURE)
         if goes_on:
             await page_of(third).click("text=Details")
+        gone_on.set()
         await until(lambda: first.over)
         await asyncio.sleep(0.5)
         assert shown[1:] == ([] if goes_on else [second])

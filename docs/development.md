@@ -4,7 +4,7 @@
 
 ```bash
 uv run patchright install --no-shell chromium   # the tests of the page capture are skipped without it
-uv run pytest -q
+uv run pytest -q -n 4 --dist worksteal          # four tests at a time, since many wait for a browser
 ```
 
 The tests need no API key and no network access.

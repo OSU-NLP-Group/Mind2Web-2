@@ -67,7 +67,7 @@ return evaluator.get_summary()
 ```bash
 uv sync
 uv run patchright install --no-shell chromium
-uv run pytest -q
+uv run pytest -q -n 4 --dist worksteal
 
 uv run mind2web2 validate example
 uv run mind2web2 cache example                     # needs no API key
