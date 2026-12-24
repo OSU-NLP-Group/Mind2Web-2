@@ -4,6 +4,7 @@ export const state = {
   agent: "",
   agents: [],
   judge: null, // how much of a page the judge sees
+  command: "uv run mind2web2 review", // starts the app again
   connected: true,
   tasks: null, // [{id, runs, answers, pages, problem}]
   jobs: new Map(), // page ID → its last capture
@@ -52,7 +53,7 @@ function listen() {
   events.onopen = () => set({ connected: true });
   events.onerror = () => (events.readyState === EventSource.CLOSED ? tryAgain(events) : set({ connected: false }));
   const on = (name, take) => events.addEventListener(name, (event) => take(JSON.parse(event.data)));
-  on("agent", ({ agents, judge }) => set({ agents, judge }));
+  on("agent", ({ agents, judge, command }) => set({ agents, judge, command }));
   on("jobs", takeJobs);
   on("tasks", takeTasks);
 }
@@ -191,15 +192,10 @@ let noticeCount = 0;
 export function notify(text, { undo, problem = false } = {}) {
   const notice = { id: ++noticeCount, text, undo, problem };
   set({ notices: [...state.notices.slice(-2), notice] });
-  setTimeout(dismiss, problem ? 15000 : 7000, notice);
+  setTimeout(dismiss, problem || text.length > 150 ? 15000 : 7000, notice);
 }
 
-/** Remove a notice.  It keeps its place for a moment, so that a second click does not reach what comes there. */
-export function dismiss(notice) {
-  notice.leaving = true;
-  set({});
-  setTimeout(() => set({ notices: state.notices.filter((other) => other !== notice) }), 500);
-}
+export const dismiss = (notice) => set({ notices: state.notices.filter((other) => other !== notice) });
 
 /** Do something that may fail, and say so if it does. */
 export async function attempt(action) {
@@ -259,17 +255,36 @@ export const capture = (pages) => attempt(async () => {
   const ids = pages.filter((page) => !underWay(page.id)).map((page) => page.id);
   if (ids.length) await post("capture", { ids });
 });
-export const captureNow = (page) => attempt(() => post("capture/now", { ids: [page.id] }));
-export const openAgain = (page) => attempt(() => post("capture/again", { ids: [page.id] }));
-export const showInChrome = (page) => attempt(() => post("capture/show", { ids: [page.id] }));
-export const skip = (page) => attempt(() => post("capture/skip", { ids: [page.id] }));
-export const stopCaptures = () => attempt(() => post("capture/skip", { ids: [] }));
+export const showInChrome = (id) => attempt(() => post("capture/show", { ids: [id] }));
+export const skip = (ids) => attempt(() => post("capture/skip", { ids }));
 
 export const addPage = (task, url) => post("add", { task, url });
 
-export const storeFiles = (page, files) => attempt(async () => {
+/** What a person drops, as [name, file].  The name of what is in a folder is its path, beginning with the folder. */
+export async function droppedFiles({ dataTransfer }) {
+  const get = (from, method) => new Promise((resolve, reject) => from[method](resolve, reject));
+  const inside = async (entry, path) => {
+    if (entry.isFile) return [[path + entry.name, await get(entry, "file")]];
+    const reader = entry.createReader();
+    const found = [];
+    for (let some; (some = await get(reader, "readEntries")).length;) found.push(...some); // it gives a hundred at a time
+    return (await Promise.all(found.map((each) => inside(each, `${path}${entry.name}/`)))).flat();
+  };
+  const dropped = [...dataTransfer.items].filter(({ kind }) => kind === "file")
+    .map((item) => [item.webkitGetAsEntry(), item.getAsFile()]); // which it tells only until the event is over
+  if (dropped.length && dropped.every(([entry]) => entry?.isDirectory)) { // perhaps one with thousands of files
+    throw new Error("To store a page that was saved with a folder, drop its HTML file together with the folder");
+  }
+  return (await Promise.all(dropped.map(([entry, file]) =>
+    (entry?.isDirectory ? inside(entry, "") : [[file.name, file]])))).flat();
+}
+
+/** Store files, given as [name, file] or as a promise of these, as the content of a page. */
+export const storeFiles = (page, given) => attempt(async () => {
+  const files = [...await given].sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true })); // pictures from top to bottom
   const form = new FormData();
-  for (const file of [...files].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }))) form.append("files", file);
-  await post(`store?agent=${encodeURIComponent(state.agent)}&id=${page.id}`, form);
-  notify(`Stored ${files.length === 1 ? files[0].name : `${files.length} files`} for ${nameOf(page)}`);
+  for (const [name, file] of files) form.append("files", file, name);
+  const { hint } = await post(`store?agent=${encodeURIComponent(state.agent)}&id=${page.id}`, form);
+  const names = files.map(([name]) => name).filter((name) => !name.includes("/"));
+  notify(`Stored ${names.length === 1 ? names[0] : `${names.length} files`} for ${nameOf(page)}${hint && `. ${hint}`}`);
 });

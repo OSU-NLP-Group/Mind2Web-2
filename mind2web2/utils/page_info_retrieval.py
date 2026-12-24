@@ -13,9 +13,10 @@ import io
 import re
 import sys
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from logging import Logger
-from typing import Any, Awaitable, Callable, Coroutine, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 import html2text
 from PIL import Image
@@ -35,6 +36,12 @@ PIECE_HEIGHT = 8_000
 """Height of the pieces in which a screenshot is taken.  In a taller one, Chromium shows the top of the page
 again from 8,192 or 16,384 pixels on, depending on the graphics hardware."""
 MAX_PDF_BYTES = 100 * 2 ** 20
+PART_BYTES = 2 ** 16
+"""In parts of which size a file is read."""
+PART_SECONDS = 30
+"""How long each part of a file may take to arrive."""
+FILE_INCOMPLETE = "the file did not arrive completely"
+TAB_CRASHED = "the tab crashed"
 LOAD_SECONDS = 10
 """How long a page whose HTML has been read may take to load the rest, such as images and advertisements."""
 TEXT_SECONDS = 5
@@ -82,11 +89,23 @@ _SCROLL_TO = """(top) => {
     if (scrolling === page) return {inView: innerHeight, total, window: innerHeight};
     return {inView: scrolling.clientHeight, total, window: innerHeight + total - scrolling.clientHeight};
 }"""
-_HAS_TEXT = "() => (document.body?.innerText || '').length > 200"
-_ASKS_FOR_PASSWORD = """() => [...document.querySelectorAll('input[type=password], input[autocomplete~=one-time-code]')]
-    .some((field) => field.checkVisibility())"""
+_HAS_TEXT = "() => document.contentType === 'application/pdf' || (document.body?.innerText || '').length > 200"
 _IMAGES_LOADED = """(maxHeight) => [...document.images].every((image) =>
     image.complete || !image.getClientRects().length || image.getBoundingClientRect().top > maxHeight)"""
+# Tells what somebody does in the page, except in its frames, such as that of a CAPTCHA: the page loses the focus to them.
+# What happens before somebody listens is kept
+_TELL_OF_INPUT = """(() => {
+    if (self !== top) return;
+    const on = (kind, options, act) => addEventListener(kind, (event) => { if (event.isTrusted) act(); }, options);
+    for (const kind of ['pointerdown', 'keydown', 'click']) on(kind, {capture: true, passive: true}, () => tell('input'));
+    on('blur', {}, () => tell('frame'));
+    let moved = 0;
+    on('pointermove', {capture: true, passive: true}, () => {
+        if (Date.now() - moved > 500) { moved = Date.now(); tell('move'); }
+    });
+    globalThis.untold = [];
+    globalThis.tell = (kind) => untold.push(kind);
+})()"""
 # The page's HTML, including the shadow roots of its elements, which outerHTML leaves out
 _PAGE_HTML = """() => {
     const shadowRoots = [];
@@ -372,6 +391,14 @@ class Tab:
     here instead, if ``wants_file`` says so for the URLs that led to it; by
     default, every one is.  The page is closed once a PDF has been read; after any
     other file, it stays as it is, as after a download that it started.
+
+    ``used`` tells whether somebody has done something with the page since
+    :meth:`load` opened it: clicked or typed in it, which :meth:`watch_input`
+    notices, or led it on from the address bar.  Otherwise, what it shows is what
+    the site itself has led to.  ``noticed`` is called with what they do:
+    ``"input"`` when they click or type, ``"frame"`` when they do so in a frame
+    of the page, which is known only of the first time, and ``"move"`` when they
+    move the pointer.
     """
 
     def __init__(self, page: Page, cdp: CDPSession):
@@ -380,9 +407,25 @@ class Tab:
         self.wants_file: Callable[[Tuple[str, ...]], bool] = lambda path: True
         self.file: Optional[asyncio.Task[Capture]] = None
         """Reads the file that the site has sent, if there is one."""
+        self.used = False
+        self.touched: Set[str] = set()
+        """The IDs of the documents in which somebody has clicked or typed."""
+        self.noticed: Callable[[str], None] = lambda kind: None
+        # Since when there is a document that cannot tell yet of what they do.  Once the next one is on its way, the browser
+        # does not connect it any more
+        self._deaf_since: Optional[float] = None
         self._cdp = cdp
         self._received: Dict[str, Document] = {}
+        self._pdfs: Dict[str, bytes] = {}  # those that the browser's viewer got, by the document's ID
         self._status: Optional[int] = None  # of the last document received
+        self._opening = False  # whether the next document is the one that load() asks for
+        self._announced = ""  # why the page itself asks for the next document, if it does
+        self.has_crashed = False
+
+        async def crashed(_: Page) -> None:
+            self.has_crashed = True
+            await self.close()  # which ends what waits for an answer, since a crashed tab gives none
+        page.on("crash", crashed)
 
     async def target(self) -> str:
         """The browser's ID of the page."""
@@ -393,24 +436,14 @@ class Tab:
         document_id = (await self._cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["loaderId"]
         return self._received.get(document_id, Document(document_id))
 
-    async def shown(self) -> Tuple[str, str]:
-        """The title of the page, and the text that it shows now."""
-        return await self.page.title(), await self.page.evaluate("() => document.body?.innerText || ''")
-
-    async def asks_for_password(self) -> bool:
-        """Whether the page shows a field for a password, or for a code that the site has sent."""
-        return await self.page.evaluate(_ASKS_FOR_PASSWORD)
-
-    async def shows_pdf(self) -> bool:
-        """Whether the page is the browser's PDF viewer."""
-        return await self.page.evaluate("() => document.contentType") == "application/pdf"
-
     async def page_or_file(self, page: Coroutine[Any, Any, Capture]) -> Capture:
         """What ``page``, the steps to capture the page, returns, or the file if the site sends one meanwhile."""
         capture = None
         try:
             capture = await page
-        except PlaywrightError:
+        except PlaywrightError as exc:
+            if self.has_crashed:
+                raise PlaywrightError(TAB_CRASHED) from exc
             if self.file is None:
                 raise
         if self.file is None:
@@ -421,6 +454,7 @@ class Tab:
     async def load(self, url: str, logger: Logger, navigation_timeout: float) -> Optional[Capture]:
         """Open ``url`` and wait until it has loaded; returns the failure if nothing came from the site."""
         page, error = self.page, None
+        self._opening, self.used = True, False
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=navigation_timeout * 1000)
         except PlaywrightTimeoutError:
@@ -430,6 +464,8 @@ class Tab:
         if page.url in ("", "about:blank") or page.url.startswith("chrome-error://"):
             if self._status is not None and self._status >= 400:  # without a page, so that the browser shows its own
                 return _error_page(self._status)
+            if "Download is starting" in (error or ""):  # as ``wants_file`` has decided
+                return Capture(error="the site sends it as a file to download")
             return Capture(error=f"navigation failed: {error or 'the browser showed an error page'}")
         if error is not None:
             logger.info(f"Navigation error ({error}); capturing what has loaded: {url}")
@@ -440,22 +476,21 @@ class Tab:
         """Wait until the page has loaded, passed a bot check that needs no person, and shows text."""
         page = self.page
         await _wait_for_load(page, LOAD_SECONDS)
-        if _JS_CHALLENGE_TITLE.search(await page.title()):
-            await _wait_until(page, f"() => !/{_JS_CHALLENGE_TITLE.pattern}/i.test(document.title)", CHALLENGE_SECONDS)
+        passed = f"() => !/{_JS_CHALLENGE_TITLE.pattern}/i.test(document.title)"
+        if not await _wait_until(page, passed, 0):
+            await _wait_until(page, passed, CHALLENGE_SECONDS)
             await _wait_for_load(page, CHALLENGE_SECONDS)
         await _wait_until(page, _HAS_TEXT, TEXT_SECONDS)
 
     async def read(self, judge: bool = True) -> Capture:
         """Capture what the page shows now; without ``judge``, also what reads like a refusal or an error page."""
-        page, cdp = self.page, self._cdp
+        page = self.page
         final_url = page.url  # before scrolling, which some pages answer by changing their URL
-        height = min(await _scroll_through(page), MAX_HEIGHT)
-        # page.set_viewport_size() resizes the browser's window too, by the wrong height if it has a toolbar
-        await cdp.send("Emulation.setDeviceMetricsOverride",
-                       {**WINDOW, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        await self._resize(WINDOW["height"])  # somebody may have made the window wider, so that the page is less high
+        await self._resize(min(await _scroll_through(page), MAX_HEIGHT))
         await asyncio.sleep(0.5)  # for what reacts to scrolling, such as a header that hides
         await _wait_until(page, _IMAGES_LOADED, IMAGE_SECONDS, MAX_HEIGHT)
-        screenshot = await _take_screenshot(cdp)
+        screenshot = await _take_screenshot(self._cdp)
         text = await asyncio.to_thread(html_to_markdown, await page.evaluate(_PAGE_HTML))  # slow on large pages
 
         status = (await self.document()).status
@@ -470,15 +505,59 @@ class Tab:
             return Capture(error="the page is blank", status=status)
         return Capture(screenshot=screenshot, text=text, status=status, final_url=final_url)
 
+    async def read_pdf(self) -> Capture:
+        """The PDF that the browser's viewer shows; the site has to send it again if the page came with it."""
+        document, url = await self.document(), self.page.url
+        if document.id in self._pdfs:
+            return Capture(pdf=self._pdfs[document.id], status=document.status, final_url=url)
+        resource = (await self._cdp.send("Network.loadNetworkResource", {
+            "frameId": await self._frame(), "url": url, "options": {"disableCache": False, "includeCredentials": True},
+        }))["resource"]
+        if not resource["success"]:
+            return Capture(error=f"the file could not be read: {resource.get('netErrorName', 'no answer')}")
+        headers = {name.lower(): value for name, value in resource.get("headers", {}).items()}
+        return await self._read_stream(resource["stream"], url, headers)
+
+    async def _resize(self, height: int) -> None:
+        # page.set_viewport_size() resizes the browser's window too, by the wrong height if it has a toolbar
+        await self._cdp.send("Emulation.setDeviceMetricsOverride",
+                             {**WINDOW, "height": height, "deviceScaleFactor": 1, "mobile": False})
+
+    @asynccontextmanager
+    async def undisturbed(self) -> AsyncIterator[None]:
+        """Ignore what somebody clicks, types, or scrolls in the page, and give it back the size of its window."""
+        await self._cdp.send("Input.setIgnoreInputEvents", {"ignore": True})
+        try:
+            yield
+        finally:
+            for command, values in (("Emulation.clearDeviceMetricsOverride", {}),
+                                    ("Input.setIgnoreInputEvents", {"ignore": False})):
+                try:
+                    await self._cdp.send(command, values)
+                except PlaywrightError:  # the page is closed
+                    pass
+
+    async def _frame(self) -> str:
+        return (await self._cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+
     async def watch_documents(self) -> None:
         """Look at each document that the page receives before the browser does; to be called before the first one."""
-        frame = (await self._cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+        frame = await self._frame()
+
+        def announced(event: dict) -> None:
+            if event["frameId"] == frame:
+                self._announced = event["reason"]
+                if self._deaf_since is not None and time.monotonic() - self._deaf_since > 0.1:
+                    self.used = True  # perhaps, since there was time for a click
 
         async def paused(event: dict) -> None:
             status = event.get("responseStatusCode")
             if event["frameId"] == frame and status is not None:
                 url = event["request"]["url"]
                 document_id = event.get("networkId", "")  # the same for all requests of a chain of redirects
+                if document_id not in self._received:
+                    self.used = not self._opening and (self.used or self._announced in ("", "anchorClick"))
+                    self._opening, self._announced = False, ""
                 led_here = self._received.get(document_id, Document(document_id)).path
                 document = self._received[document_id] = Document(document_id, (*led_here, url), status)
                 headers = {header["name"].lower(): header["value"].lower()
@@ -486,20 +565,72 @@ class Tab:
                 kind = headers.get("content-type", "")
                 is_file = ("pdf" in kind or "octet-stream" in kind
                            or headers.get("content-disposition", "").startswith("attachment"))
-                if is_file and not 300 <= status < 400 and self.wants_file(document.path):
-                    self.file = asyncio.ensure_future(self._capture_file(event["requestId"], url, status))
-                    return
+                if is_file and not 300 <= status < 400:
+                    if self.wants_file(document.path):
+                        self.file = asyncio.ensure_future(self._capture_file(event["requestId"], url, status, headers))
+                        return
+                    if "pdf" in kind:
+                        await self._keep_pdf(event["requestId"], document_id, headers)
                 self._status = status
             try:
                 await self._cdp.send("Fetch.continueRequest", {"requestId": event["requestId"]})
             except PlaywrightError:  # the page has gone on to another document, or is closed
                 pass
 
+        self._cdp.on("Page.frameRequestedNavigation", announced)
+        await self._cdp.send("Page.enable")
         self._cdp.on("Fetch.requestPaused", paused)
         await self._cdp.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Response"}]})
 
-    async def _capture_file(self, request_id: str, url: str, status: int) -> Capture:
-        capture = await self._read_file(request_id, url)
+    async def watch_input(self) -> None:
+        """Notice what somebody does in the page.
+
+        The browser tells of it at once, and so before the next document arrives
+        to which that leads.  The page's own scripts cannot notice this.
+        """
+        world = "mind2web2"
+        documents: Dict[str, str] = {}  # by the names of the functions that tell
+
+        async def listen(frame: dict, script: str = "") -> None:
+            if "parentId" in frame:
+                return
+            self._deaf_since = arrived = time.monotonic()
+            name = f"tell{len(documents)}"
+            documents[name] = frame["loaderId"]
+            try:
+                made = await self._cdp.send("Page.createIsolatedWorld", {"frameId": frame["id"], "worldName": world})
+                context = made["executionContextId"]
+                await self._cdp.send("Runtime.addBinding", {"name": name, "executionContextId": context})
+                await self._cdp.send("Runtime.evaluate", {"contextId": context, "expression":
+                    f"{script}; tell = {name}; for (const kind of untold.splice(0)) tell(kind)"})
+            except PlaywrightError:  # the page has gone on to another document, or is closed
+                return
+            if self._deaf_since == arrived:
+                self._deaf_since = None
+
+        async def arrived(event: dict) -> None:
+            await listen(event["frame"])
+
+        async def reopened(event: dict) -> None:
+            await listen(event["frame"], _TELL_OF_INPUT)  # since document.open() has removed the listeners
+
+        def told(event: dict) -> None:
+            kind, is_first = event["payload"], not self.used
+            if kind != "move":
+                self.used = True
+                self.touched.add(documents[event["name"]])
+            if kind != "frame" or is_first:  # scripts can move the focus as well, again and again
+                self.noticed(kind)
+
+        self._cdp.on("Runtime.bindingCalled", told)
+        self._cdp.on("Page.frameNavigated", arrived)
+        self._cdp.on("Page.documentOpened", reopened)
+        await self._cdp.send("Page.enable")
+        await self._cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": _TELL_OF_INPUT, "worldName": world})
+        await listen((await self._cdp.send("Page.getFrameTree"))["frameTree"]["frame"], _TELL_OF_INPUT)
+
+    async def _capture_file(self, request_id: str, url: str, status: int, headers: Dict[str, str]) -> Capture:
+        capture = await self._read_file(request_id, url, headers)
         capture.status = status
         try:
             if capture.ok:
@@ -510,21 +641,48 @@ class Tab:
             pass
         return capture
 
-    async def _read_file(self, request_id: str, url: str) -> Capture:
+    async def _keep_pdf(self, request_id: str, document_id: str, headers: Dict[str, str]) -> None:
+        """Keep a PDF that the browser's viewer is about to get, since the site may send it only once."""
         try:
-            stream = (await self._cdp.send("Fetch.takeResponseBodyAsStream", {"requestId": request_id}))["stream"]
-            data = bytearray()
+            response = await self._cdp.send("Fetch.getResponseBody", {"requestId": request_id})
+        except PlaywrightError:
+            return
+        data = base64.b64decode(response["body"]) if response["base64Encoded"] else response["body"].encode()
+        if is_pdf(data) and len(data) <= MAX_PDF_BYTES and _is_complete(data, headers):
+            self._pdfs = {document_id: data}
+
+    async def _read_file(self, request_id: str, url: str, headers: Dict[str, str]) -> Capture:
+        try:
+            body = await self._cdp.send("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
+        except PlaywrightError:  # the page is closed, or has gone on to another document
+            return Capture(error=FILE_INCOMPLETE)
+        return await self._read_stream(body["stream"], url, headers)
+
+    async def _read_stream(self, stream: str, url: str, headers: Dict[str, str]) -> Capture:
+        data = bytearray()
+        try:
             while True:
-                part = await self._cdp.send("IO.read", {"handle": stream, "size": 2 ** 20})
+                read = self._cdp.send("IO.read", {"handle": stream, "size": PART_BYTES})
+                part = await asyncio.wait_for(read, PART_SECONDS)
                 data += base64.b64decode(part["data"]) if part.get("base64Encoded") else part["data"].encode()
                 if (part["eof"] or len(data) >= 1024) and not is_pdf(data):
                     return Capture(error="the URL serves a file that is not a PDF")
                 if len(data) > MAX_PDF_BYTES:
                     return Capture(error=f"the PDF is larger than {MAX_PDF_BYTES >> 20} MB")
-                if part["eof"]:
+                if part["eof"] and _is_complete(data, headers):
                     return Capture(pdf=bytes(data), final_url=url)
-        except PlaywrightError as e:
-            return Capture(error=f"the file could not be read: {e}".splitlines()[0])
+                if part["eof"]:
+                    return Capture(error=FILE_INCOMPLETE)
+        except (PlaywrightError, TimeoutError):
+            return Capture(error=FILE_INCOMPLETE)
+
+
+def _is_complete(pdf: Union[bytes, bytearray], headers: Dict[str, str]) -> bool:
+    """Whether all of a PDF has arrived: the browser does not tell if the connection broke off."""
+    length = headers.get("content-length", "")
+    if length.isdigit() and "content-encoding" not in headers:
+        return len(pdf) >= int(length)
+    return b"%%EOF" in pdf[-2048:]
 
 
 async def _wait_for_load(page: Page, seconds: float) -> None:
@@ -535,15 +693,20 @@ async def _wait_for_load(page: Page, seconds: float) -> None:
         pass
 
 
-async def _wait_until(page: Page, condition: str, seconds: float, argument: Any = None) -> None:
-    """Wait until ``condition``, a JavaScript function, returns true in the page, for at most ``seconds``."""
+async def _wait_until(page: Page, condition: str, seconds: float, argument: Any = None) -> bool:
+    """Wait until ``condition``, a JavaScript function, returns true in the page, for at most ``seconds``.
+
+    Returns whether it did.
+    """
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
+    while True:
         try:
             if await page.evaluate(condition, argument):
-                return
+                return True
         except PlaywrightError:  # the page is loading anew, for example after a passed bot check
             pass
+        if time.monotonic() >= end:
+            return False
         await asyncio.sleep(0.1)
 
 

@@ -1,21 +1,21 @@
 // Small parts that the sheet and the open page share.
 
 import { html, useEffect, useRef } from "../vendor/htm-preact.js";
-import { capture, decide, decodeURI_, dismiss, isLast, set, state, underWay } from "./store.js";
+import { capture, decide, decodeURI_, dismiss, isLast, notify, set, state, underWay } from "./store.js";
 
 // What seems wrong with a page, or has been decided, in a few words
 export const LABELS = {
   ready: "Ready", accepted: "Kept as it is", flagged: "Flagged as wrong", pending: "Not captured yet",
   refused: "The site refused the browser", failed: "Could not be loaded", check: "Shows a bot check",
-  login: "Asks to log in", error: "Shows an error", empty: "Has no text", missing: "Does not exist",
+  login: "Asks to log in", consent: "Asks about cookies", error: "Shows an error", empty: "Has little text", missing: "Does not exist",
 };
 
 export const count = (number, noun) => `${number.toLocaleString("en")} ${noun}${number === 1 ? "" : "s"}`;
 
 export const when = (time) => new Date(time).toLocaleString("en", { dateStyle: "long", timeStyle: "short" });
 
-/** The page's URL, unless following it would do something else than open a web page. */
-export const webUrl = (page) => (/^https?:/i.test(page.url) ? page.url : undefined);
+/** A URL, unless following it would do something else than open a web page. */
+export const webUrl = (url) => (/^https?:/i.test(url) ? url : undefined);
 
 /** A page's address in two parts: the site, and the rest as a person reads it. */
 export function address(page) {
@@ -63,14 +63,14 @@ export const Pencil = () => html`
     </filter>
   </svg>`;
 
-/** What a person can decide about pages; `short` leaves out the captures. */
+/** What a person can decide about pages. */
 export function Decisions({ pages }) {
   const all = (...statuses) => pages.every((page) => statuses.includes(page.status));
   const some = pages.length > 1;
   const attention = pages.some((page) => page.attention);
   const decided = all("accepted", "flagged");
   return html`
-    ${decided && html`<button onClick=${() => decide("clear", pages)}>Take back</button>`}
+    ${decided && html`<button onClick=${() => decide("clear", pages)}>Take back <${Key}>U<//></button>`}
     ${!all("accepted", "ready", "missing") && !decided && html`
       <button onClick=${() => decide("accept", pages)}>Keep as ${some ? "they are" : "it is"} <${Key}>A<//></button>`}
     ${pages.every((page) => page.file) && !all("flagged") && html`
@@ -81,12 +81,16 @@ export function Decisions({ pages }) {
 
 export function Notices() {
   return html`<div class="notices" role="status">${state.notices.map((notice) => html`
-    <div key=${notice.id} class=${`notice ${notice.problem ? "problem" : ""} ${notice.leaving ? "leaving" : ""}`}>
+    <div key=${notice.id} class=${`notice ${notice.problem ? "problem" : ""}`}>
       <span>${notice.text}</span>
-      ${notice.undo && html`<button disabled=${notice.leaving} onClick=${notice.undo}>Undo ${isLast(notice.undo) && html`<${Key}>Z<//>`}</button>`}
-      <button class="close" aria-label="Dismiss" disabled=${notice.leaving} onClick=${() => dismiss(notice)}>×</button>
+      ${notice.undo && html`<button onClick=${notice.undo}>Undo ${isLast(notice.undo) && html`<${Key}>Z<//>`}</button>`}
+      <button class="close" aria-label="Dismiss" onClick=${() => dismiss(notice)}>×</button>
     </div>`)}</div>`;
 }
+
+/** Copies a command, unless the browser does not allow that, as at the address of another computer. */
+export const Copy = ({ text }) => navigator.clipboard && html`
+  <button onClick=${() => navigator.clipboard.writeText(text).then(() => notify("Copied the command"))}>Copy</button>`;
 
 export function Dialog({ title, children }) {
   const ref = useRef();

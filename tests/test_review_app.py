@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
 import logging
+import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -21,7 +24,7 @@ from fastapi.testclient import TestClient
 from patchright.async_api import async_playwright, expect
 from PIL import Image
 
-from judging import pdf_bytes, png
+from judging import CONTENT, pdf_bytes, png
 from local_site import LocalSite, Route
 from mind2web2 import capture_window
 from mind2web2.cli import main
@@ -30,6 +33,8 @@ from mind2web2.review_app import server
 from mind2web2.review_app.server import create_app
 from mind2web2.utils import page_info_retrieval
 from mind2web2.utils.cache_filesys import CacheFileSys
+
+expect.set_options(timeout=15_000)  # since a machine that runs many tests at once takes long to open a window
 
 A, B, C, D = (f"https://{letter}.example.com/page" for letter in "abcd")
 ANSWER = f"""# Clubs
@@ -40,6 +45,7 @@ ANSWER = f"""# Clubs
 [4]: {D}
 """
 CHECK = "Verify you are not a robot"
+CAPTURE, OPEN = "button:text('Capture this tab')", "button:text('Open the cited page')"  # in the panel of a waiting tab
 CELLAR = Route(body=b"<h1>The cellar</h1>" + b"<p>The second club is a cellar.</p>" * 200)
 
 
@@ -123,6 +129,38 @@ def test_an_open_page_is_told_what_the_pages_are(told, client):
     assert client.get("/api/events?agent=nobody").status_code == 404
 
 
+def test_a_decision_does_not_wait_until_every_task_has_been_read(app, tmp_path, monkeypatch):
+    """An open page of the app that is looked at again asks for all of them."""
+    for number in range(20):
+        answer = tmp_path / "answers" / "agent" / f"task{number:02}" / "answer_1.md"
+        answer.parent.mkdir()
+        answer.write_text(f"https://example.com/{number}")
+    read = server._task
+
+    def slowly(pages, task_id):
+        time.sleep(0.05)
+        return read(pages, task_id)
+
+    monkeypatch.setattr(server, "_task", slowly)
+    desk = app.state.desk
+
+    async def main() -> None:
+        async def all_tasks() -> float:
+            events, start = desk.events("agent"), time.monotonic()
+            for _ in range(3):
+                await anext(events)
+            await events.aclose()
+            return time.monotonic() - start
+
+        first = asyncio.create_task(all_tasks())
+        await asyncio.sleep(0.1)
+        start = time.monotonic()
+        await desk.ask("agent", lambda pages: None)
+        assert time.monotonic() - start < 0.5 < await first
+        assert await all_tasks() < 0.5  # since nothing has changed
+    asyncio.run(main())
+
+
 def test_the_answers_tell_where_they_cite_each_page(client, ids):
     answers = client.get("/api/answers?agent=agent&task=clubs").json()
     assert answers["passages"][ids[A]] == [{"run": 1, "line": 2, "above": ["Clubs"]}]
@@ -157,6 +195,13 @@ def test_files_that_are_not_named_by_their_content_are_not_kept_by_the_browser(t
     (folder / "index.json").write_text(json.dumps({A: "web"}))
     for what in ("text", "thumbnail", "screenshot"):
         assert client.get(f"/files/agent/clubs/{name}/{what}").headers["cache-control"] == "no-cache"
+
+
+def test_the_browser_asks_whether_the_files_of_the_app_have_changed(client):
+    for path in ("/", "/js/main.js", "/app.css"):
+        response = client.get(path)
+        assert response.headers["cache-control"] == "no-cache"
+        assert client.get(path, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
 
 
 def test_no_other_file_is_sent(client, cache):
@@ -196,14 +241,34 @@ def test_files_from_another_browser_can_be_stored(client, cache, ids):
     def store(*files):
         return client.post(f"/api/store?agent=agent&id={ids[B]}", files=[("files", file) for file in files])
 
-    assert store(("saved.pdf", pdf_bytes("The cellar"))).status_code == 204
+    assert store(("saved.pdf", pdf_bytes("The cellar"))).json() == {"hint": ""}
     assert (cache.entry(B).type, cache.entry(B).review) == ("pdf", "ok")
-    assert store(("1.png", png(1100, 700)), ("2.png", png(1100, 500))).status_code == 204
+    assert store(("1.png", png(1100, 700)), ("2.png", png(1100, 500))).status_code == 200
     with Image.open(io.BytesIO(cache.screenshot(cache.entry(B)))) as image:
         assert image.size == (1100, 1200)
     refused = store(("archive.zip", b"PK"))
     assert (refused.status_code, refused.json()["detail"]) == (
         422, "archive.zip is neither a PDF nor a page saved as MHTML or HTML")
+
+
+def test_a_page_is_stored_with_the_folder_that_was_saved_with_it(client, cache, ids, chromium):
+    def store(*names: str) -> tuple[int, str]:
+        """The height of the page with these files, and the hint."""
+        contents = {"page.html": b'<h1>The cellar</h1><img src="page_files/cellar.png">', "page_files/cellar.png": png(600, 900)}
+        response = client.post(f"/api/store?agent=agent&id={ids[B]}", files=[("files", (name, contents[name])) for name in names])
+        return Image.open(io.BytesIO(cache.screenshot(cache.entry(B)))).height, response.json()["hint"]
+
+    without, hint = store("page.html")
+    assert hint.startswith("The pictures and styles of the page are not in the file.")
+    height, hint = store("page_files/cellar.png", "page.html")
+    assert height > without + 100 and hint == ""
+
+
+def test_a_file_is_stored_for_the_very_page_that_was_named(client, cache, ids):
+    cache.remove(B)
+    cache.put_web(A, "The cellar", png(), final_url=B)  # so that page A is listed for B, too
+    client.post(f"/api/store?agent=agent&id={ids[B]}", files=[("files", ("b.pdf", pdf_bytes("The cellar")))])
+    assert (cache.entry(A).type, cache.entry(B).type) == ("web", "pdf")
 
 
 def until(condition) -> None:
@@ -289,6 +354,18 @@ def test_the_command_serves_the_app_until_it_is_interrupted(tmp_path, cache):
     assert (process.returncode, output) == (0, "")
 
 
+def test_the_app_knows_the_command_that_starts_it_again(tmp_path, cache, monkeypatch):
+    created = []
+    monkeypatch.setattr(server, "create_app", lambda *arguments: created.append(arguments) or create_app(*arguments))
+    monkeypatch.setattr(server._Server, "run", lambda self, sockets: None)
+    folders = ("--cache-dir", str(tmp_path / "cache"), "--answers-dir", str(tmp_path / "answers"))
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        port = str(other.getsockname()[1])
+    assert main(["review", "agent", "--no-browser", "--port", port, *folders]) == 0
+    assert created[0][-1] == shlex.join(["uv", "run", "mind2web2", "review", "agent", *folders, "--port", port])
+
+
 def test_the_command_says_why_it_cannot_listen(tmp_path, cache, capsys):
     folders = ("--cache-dir", str(tmp_path / "cache"), "--answers-dir", str(tmp_path / "answers"))
     assert main(["review", "--host", "192.0.2.1", *folders]) == 1  # an address that no computer has
@@ -370,6 +447,17 @@ async def serving(app, port: int = 0):
         await running
 
 
+async def until_async(condition) -> None:
+    async with asyncio.timeout(20):
+        while not condition():
+            await asyncio.sleep(0.05)
+
+
+async def decided(cache, *reviews: str, urls=None) -> None:
+    """Wait until this is stored as the decisions about the pages; the app shows them before that."""
+    await until_async(lambda: [cache.entry(url).review for url in urls or (A, B, C, D)] == [*reviews])
+
+
 def page_id(url: str) -> str:
     return hashlib.sha256(f"clubs {url}".encode()).hexdigest()[:8]
 
@@ -407,12 +495,12 @@ def test_the_keyboard_goes_through_the_pages_and_every_decision_can_be_undone(in
         await expect(page.locator(".passage mark")).to_have_text("a cellar")
         await page.keyboard.press("a")  # which goes on to the next page
         await expect(page.locator(".about h1")).to_have_text("c.example.com/page")
-        assert cache.entry(B).review == "ok"
+        await decided(cache, "ok", urls=[B])
         await page.keyboard.press("Escape")
         await expect(tile(page, B).locator(".mark.accepted")).to_have_count(1)  # it stays listed for now
         await page.keyboard.press("z")
         await expect(tile(page, B).locator(".mark")).to_have_count(0)
-        assert cache.entry(B).review == ""
+        await decided(cache, "", urls=[B])
     in_browser(steps)
 
 
@@ -437,17 +525,39 @@ def test_undo_takes_back_the_last_decision_and_shows_its_page(in_browser, cache,
     in_browser(steps)
 
 
+def test_the_second_click_of_a_double_click_does_nothing(in_browser, cache, ids):
+    async def steps(page, desk):
+        for action, status in {"Keep as it is": "ok", "Take back": "", "Flag as wrong": "flagged"}.items():
+            await page.locator(f".head >> text={action}").click(click_count=2, delay=50)
+            await asyncio.sleep(0.5)  # another action is at its place by now
+            await decided(cache, status, urls=[C])
+    in_browser(steps, f"#/agent/all/{ids[C]}")
+
+
 def test_a_double_click_undoes_only_one_decision(in_browser, cache):
     async def steps(page, desk):
         for key in ("ArrowRight", "a", "ArrowRight", "a"):
             await page.keyboard.press(key)
         await expect(page.locator(".mark.accepted")).to_have_count(2)
-        for remaining in (1, 0):  # after the first one, the other notice moves to its place, and after that a page is there
+        for remaining in (1, 0):  # after the first click, the other notice moves to its place, and after that a page is there
             await page.locator(".notice >> text=Undo").last.click(click_count=2, delay=50)
             await expect(page.locator(".mark.accepted")).to_have_count(remaining)
             await expect(page.locator(".notice")).to_have_count(remaining)
         assert await page.locator(".loupe").count() == 0
     in_browser(steps)
+
+
+def test_an_old_decision_can_be_taken_back(in_browser, cache):
+    cache.set_reviews({B: "ok", A: "flagged"})
+
+    async def steps(page, desk):
+        await expect(page.locator(".tile")).to_have_count(4)
+        await page.keyboard.press("ControlOrMeta+a")
+        await page.keyboard.press("u")
+        await expect(page.locator(".notice")).to_contain_text("Took back the decision about 2 pages")
+        await expect(page.locator(".mark")).to_have_count(0)
+        await decided(cache, "", "", "", "")
+    in_browser(steps, "#/agent/all")
 
 
 def test_undo_does_not_reach_the_pages_of_another_agent(in_browser, tmp_path, cache, write_answer):
@@ -484,7 +594,7 @@ def test_a_key_that_is_held_acts_once(in_browser, cache):
         await hold("x")
         await expect(page.locator(".about h1")).to_have_text("b.example.com/page")
         await expect(page.locator(".notice")).to_have_count(1)
-        assert [cache.entry(url).review for url in (A, B, C, D)] == ["flagged", "", "", ""]
+        await decided(cache, "flagged", "", "", "")
     in_browser(steps, "#/agent/all")
 
 
@@ -537,6 +647,78 @@ def test_a_file_is_stored_for_the_page_on_which_it_is_dropped(in_browser, tmp_pa
     in_browser(steps)
 
 
+def test_files_can_be_chosen_in_a_dialog(in_browser, tmp_path, cache, ids):
+    (tmp_path / "10.png").write_bytes(png(1100, 300, (255, 255, 255)))
+    (tmp_path / "9.png").write_bytes(png(1100, 700, (0, 0, 0)))
+
+    async def steps(page, desk):
+        async def choose(*names: str) -> None:
+            await page.keyboard.press("f")
+            await (await dialogs.get()).set_files([tmp_path / name for name in names])
+
+        page.on("filechooser", (dialogs := asyncio.Queue()).put_nowait)
+        await expect(page.locator("text=Store a file")).to_be_visible()
+        await choose("10.png", "9.png")
+        await expect(page.locator(".notice")).to_have_text(re.compile("Stored 2 files for b.example.com/page"))
+        image = Image.open(io.BytesIO(cache.screenshot(cache.entry(B)))).convert("L")
+        assert image.height == 1000 and image.getpixel((500, 100)) < 50 < 200 < image.getpixel((500, 900))
+        await choose("9.png")
+        await expect(page.locator(".notice").last).to_have_text(re.compile("Stored 9.png for b.example.com/page"))
+    in_browser(steps, f"#/agent/all/{ids[B]}")
+
+
+def test_a_page_that_was_saved_with_a_folder_can_be_dropped(in_browser, tmp_path, cache, ids):
+    """The browser tells what is in a folder only of real drags, for which these entries stand."""
+    page_html = '<h1>The cellar</h1><img src="./saved_files/deep/cellar.png">'
+
+    async def steps(page, desk):
+        async def drop(*names: str) -> None:
+            await page.evaluate("""([names, html, picture]) => {
+                const file = (name, content) => ({
+                    isFile: true, name, file: (done) => done(new File([content], name)) });
+                const folder = (name, entries) => ({
+                    isDirectory: true, name,
+                    createReader: () => ({ readEntries: (done) => done(entries.splice(0, 1)) }) }); // some at a time
+                const bytes = Uint8Array.from(atob(picture), (letter) => letter.charCodeAt(0));
+                const entries = {
+                    "saved.html": file("saved.html", html),
+                    saved_files: folder("saved_files", [file("a.css", ""), folder("deep", [file("cellar.png", bytes)])]) };
+                const items = names.map((name) => ({
+                    kind: "file", webkitGetAsEntry: () => entries[name], getAsFile: () => new File([html], name) }));
+                const event = new Event("drop", { bubbles: true, cancelable: true });
+                event.dataTransfer = { types: ["Files"], items };
+                document.querySelector(".loupe").dispatchEvent(event);
+            }""", [names, page_html, base64.b64encode(png(600, 900)).decode()], isolated_context=False)
+
+        async def stored() -> int:
+            await expect(page.locator(".notice").last).to_contain_text("Stored saved.html for b.example.com/page")
+            return Image.open(io.BytesIO(cache.screenshot(cache.entry(B)))).height
+
+        await drop("saved_files")
+        await expect(page.locator(".notice")).to_contain_text("drop its HTML file together with the folder")
+        await drop("saved.html")
+        without = await stored()
+        await expect(page.locator(".notice").last).to_contain_text("The pictures and styles of the page are not in the file")
+        await drop("saved_files", "saved.html")
+        await until_async(lambda: Image.open(io.BytesIO(cache.screenshot(cache.entry(B)))).height > without + 100)
+        await expect(page.locator(".notice").last).to_have_text(re.compile("Stored saved.html for b.example.com/page.?$"))
+    in_browser(steps, f"#/agent/all/{ids[B]}")
+
+
+def test_a_picture_of_the_app_cannot_be_dragged(in_browser, ids):
+    """Let go over an open page, it would replace what was captured of that."""
+    async def steps(page, desk):
+        await page.locator(".print > img").wait_for()
+        await page.evaluate("""addEventListener("dragstart", (event) => { window.dragged = !event.defaultPrevented; })""",
+                            isolated_context=False)
+        await page.mouse.move(900, 300)
+        await page.mouse.down()
+        await page.mouse.move(950, 400, steps=5)
+        await page.mouse.up()
+        assert await page.evaluate("window.dragged", isolated_context=False) is False
+    in_browser(steps, f"#/agent/all/{ids[A]}")
+
+
 def test_several_pages_can_be_selected(in_browser, cache):
     async def steps(page, desk):
         await expect(page.locator(".tile")).to_have_count(4)
@@ -547,7 +729,7 @@ def test_several_pages_can_be_selected(in_browser, cache):
         await expect(page.locator(".top")).to_contain_text("3 pages selected")
         await page.keyboard.press("x")  # flags those of them that have been captured
         await expect(page.locator(".mark.flagged")).to_have_count(2)
-        assert [cache.entry(url).review for url in (A, B, C, D)] == ["flagged", "", "", "flagged"]
+        await decided(cache, "flagged", "", "", "flagged")
     in_browser(steps, "#/agent/all")
 
 
@@ -622,6 +804,14 @@ def test_only_pages_of_the_app_that_can_be_seen_listen_to_the_server(in_browser,
     in_browser(steps)
 
 
+def test_an_agent_without_pages_is_shown_as_such(in_browser, tmp_path):
+    (tmp_path / "answers" / "empty" / "clubs").mkdir(parents=True)
+
+    async def steps(page, desk):
+        await expect(page.locator(".nothing")).to_contain_text("empty has no pages yet")
+    in_browser(steps, "#/empty")
+
+
 def test_an_address_with_an_unknown_agent_leads_to_a_known_one(in_browser):
     async def steps(page, desk):
         await expect(page.locator(".notice")).to_contain_text("There is no agent “nobody”")
@@ -641,6 +831,7 @@ def test_the_open_page_goes_on_when_the_command_is_started_again(tmp_path, app, 
                 await page.click("text=Capture 1 page in Chrome")
                 await expect(page.locator(".tile")).to_contain_text("Waits for you in Chrome")
             await expect(page.locator(".situation")).to_contain_text("The app is not running any more")
+            await expect(page.locator(".situation code")).to_have_text("uv run mind2web2 review")
             async with serving(create_app(tmp_path / "cache", tmp_path / "answers", "agent"), int(url.rsplit(":", 1)[1])):
                 await expect(page.locator(".situation")).to_have_count(0, timeout=15_000)
                 await expect(page.locator(".tile")).to_contain_text("Not captured yet")
@@ -660,9 +851,9 @@ def test_a_page_that_asks_for_a_person_is_captured_once_they_have_helped(in_brow
         await expect(cellar).to_contain_text("Waits for you in Chrome")
         await expect(page.locator(".situation")).to_contain_text("One page waits for you in Chrome.")
         await cellar.click()
-        await expect(page.locator(".standing")).to_contain_text("the site asks for a person")
-        [job] = desk.under_way("agent")
-        await job.tab.page.click("text=I am a person")
+        await expect(page.locator(".standing")).to_contain_text("Waits for you in Chrome. The site refused the browser")
+        [job] = desk.window.jobs
+        await job.tabs[0].page.click("text=I am a person")
         await expect(page.locator(".pane img")).to_be_visible()  # the screenshot, as soon as it is there
         await expect(page.locator(".standing")).to_contain_text("Nothing seems wrong with this page")
         await expect(page.locator(".notice")).to_contain_text("Captured 1 of 1 page")
@@ -675,7 +866,7 @@ def test_a_page_that_asks_for_a_person_is_captured_once_they_have_helped(in_brow
         assert cache.text(cache.entry(site.url("/cellar"))).startswith("# The cellar")
 
 
-def test_the_person_can_open_the_page_again_after_a_login(in_browser, write_answer, cache):
+def test_a_login_leads_to_another_page_first(in_browser, write_answer, cache):
     def cellar(handler) -> Route:
         return CELLAR if "member=1" in (handler.headers.get("Cookie") or "") else Route(302, headers={"Location": "/login"})
 
@@ -683,10 +874,10 @@ def test_the_person_can_open_the_page_again_after_a_login(in_browser, write_answ
         await page.click(".tile")
         await page.keyboard.press("c")
         await expect(page.locator(".print")).to_contain_text("The site asked to log in")
-        [job] = desk.under_way("agent")
-        await job.tab.page.click("button")
-        await expect(page.locator(".standing")).to_have_text("Chrome shows another page now, as often after a login.")
-        await page.click("text=Open the page again")
+        [job] = desk.window.jobs
+        await job.tabs[0].page.click("form button")
+        await expect(page.locator(".standing")).to_contain_text("The tab shows another page than the cited one")
+        await job.tabs[0].page.click(OPEN)
         await expect(page.locator(".standing")).to_contain_text("Nothing seems wrong with this page")
 
     with LocalSite({"/cellar": Route(respond=cellar), "/": Route(body=b"<p>The latest news of the clubs.</p>" * 100),
@@ -699,14 +890,20 @@ def test_the_person_can_open_the_page_again_after_a_login(in_browser, write_answ
         assert cache.text(cache.entry(site.url("/cellar"))).startswith("# The cellar")
 
 
-def test_a_flagged_page_is_captured_when_the_person_says_so(in_browser, write_answer, cache):
+def test_a_flagged_page_is_captured_when_the_person_says_so(in_browser, write_answer, cache, monkeypatch):
+    shown = []
+    monkeypatch.setattr(capture_window.CaptureWindow, "show", lambda self, job: shown.append(job) or asyncio.sleep(0))
+
     async def steps(page, desk):
         await page.click(".tile")
         await page.keyboard.press("c")
-        await expect(page.locator(".standing")).to_contain_text("Make it look as it should")
-        [job] = desk.under_way("agent")
-        await job.tab.page.evaluate("document.body.innerHTML = '<h1>The prices</h1>'", isolated_context=False)
-        await page.keyboard.press("c")
+        await expect(page.locator(".standing")).to_contain_text("Make the page look as it should")
+        [job] = desk.window.jobs
+        shown.clear()
+        await page.keyboard.press("c")  # leads to the tab
+        await until_async(lambda: shown == [job])
+        await job.tabs[0].page.evaluate("document.body.innerHTML = '<h1>The prices</h1>'", isolated_context=False)
+        await job.tabs[0].page.click(CAPTURE)
         await expect(page.locator(".standing")).to_contain_text("You keep this page as it is")
 
     with LocalSite({"/tabs": Route(body=b"<h1>The overview</h1>")}) as site:
@@ -717,6 +914,52 @@ def test_a_flagged_page_is_captured_when_the_person_says_so(in_browser, write_an
         cache.set_reviews({url: "flagged"})
         in_browser(steps)
         assert cache.text(cache.entry(url)).strip() == "# The prices"
+
+
+def test_a_page_that_waits_can_be_reached_although_it_is_not_listed(in_browser, write_answer, cache, tmp_path, monkeypatch):
+    """The capture of another page has led to it meanwhile, and one of the tasks cannot be read."""
+    shown = []
+    monkeypatch.setattr(capture_window.CaptureWindow, "show", lambda self, job: shown.append(job) or asyncio.sleep(0))
+    broken = tmp_path / "cache" / "agent" / "broken" / "index.json"
+    broken.parent.mkdir()
+    broken.write_text("{")
+
+    async def steps(page, desk):
+        await page.click("text=Capture 1 page in Chrome")
+        bar = page.locator(".situation.you")
+        await expect(bar).to_contain_text("One page waits for you in Chrome.")
+        await expect(page.locator(".situation.gone")).to_contain_text("broken: Cannot read")
+        cache.put_web(A, CONTENT, png(), final_url=desk.window.jobs[0].url)
+        await expect(page.locator(".tile")).to_have_count(0)
+        shown.clear()
+        await bar.locator("text=Show in Chrome").click()
+        await until_async(lambda: shown == desk.window.jobs)
+        await bar.locator("text=Stop").click()
+        await expect(bar).to_have_count(0)
+
+    with LocalSite({"/refused": Route(403, b"<title>Access denied</title>")}) as site:
+        write_answer(f"{A} leads to {site.url('/refused')}")
+        for url in (B, C, D):
+            cache.remove(url)
+        in_browser(steps)
+
+
+def test_one_capture_can_be_skipped(in_browser, write_answer, cache):
+    async def steps(page, desk):
+        await page.keyboard.press("ControlOrMeta+a")
+        await page.keyboard.press("c")
+        await expect(page.locator(".tile >> text=Waits for you in Chrome")).to_have_count(2)
+        await page.click(".tile >> nth=1")
+        await page.keyboard.press("s")
+        await expect(page.locator(".standing")).to_contain_text("Not captured yet")
+        assert [job.state for job in desk.window.jobs] == ["waiting", "skipped"]
+
+    with LocalSite({"/refused": Route(403, b"<title>Access denied</title>")}) as site, LocalSite(
+            {"/refused": Route(403, b"<title>Access denied</title>")}) as other:
+        write_answer(f"{site.url('/refused')} {other.url('/refused')}")
+        for url in (A, B, C, D):
+            cache.remove(url)
+        in_browser(steps)
 
 
 def test_captures_can_be_stopped(in_browser, write_answer, cache, caplog):

@@ -6,20 +6,22 @@ import gzip
 import io
 import logging
 import re
+import time
 
 import pytest
+from patchright.async_api import async_playwright
 from PIL import Image
 
 from judging import pdf_bytes, png
 from local_site import HTML, LocalSite, Route, unused_port_url
 from mind2web2.utils import page_info_retrieval
-from mind2web2.utils.page_info_retrieval import BatchBrowserManager, Capture, detect_block
+from mind2web2.utils.page_info_retrieval import BatchBrowserManager, Capture, Tab, detect_block
 
 LOGGER = logging.getLogger("test")
 
 NAVIGATION_TIMEOUT = 8
 """Seconds; generous, so that a loaded machine still loads the local pages in time."""
-WAITS = {"TEXT_SECONDS": 1, "IMAGE_SECONDS": 1, "CHALLENGE_SECONDS": 10}
+WAITS = {"TEXT_SECONDS": 1, "IMAGE_SECONDS": 1, "CHALLENGE_SECONDS": 10, "PART_SECONDS": 1}
 """How long the captures wait for what the local pages show at once or never."""
 CHALLENGE_SECONDS = 4
 """When the local bot check passes: later than a page with little text is captured, so that the capture shows
@@ -82,6 +84,10 @@ OUTCOMES = {
     "/starts-a-download": html("<h1>Thank you for downloading</h1>"
                                "<script>setTimeout(() => { location.href = '/download' }, 300)</script>"),
     "/hang": Route(body=b"too late", delay=3 * NAVIGATION_TIMEOUT),
+    "/broken-off-paper": Route(body=PDF, headers=PDF_TYPE, breaks_off=True),
+    "/broken-off-compressed-paper": Route(body=gzip.compress(PDF), headers=PDF_TYPE | {"Content-Encoding": "gzip"},
+                                          breaks_off=True),
+    "/stalled-paper": Route(body=PDF, headers=PDF_TYPE, pause=5 * WAITS["PART_SECONDS"]),
 }
 PAPERS = {  # which a browser shows in a viewer or downloads
     "/paper": Route(body=PDF, headers=PDF_TYPE),
@@ -136,6 +142,7 @@ def captures(site_and_captures):
 
 
 def test_capture_outcomes(captures):
+    incomplete = {"ok": False, "blocked": False, "status": 200, "error": "the file did not arrive completely"}
     assert {name: outcome(captures[name]) for name in [*OUTCOMES, "refused"]} == {
         "/article": {"ok": True, "blocked": False, "status": 200, "error": None},
         "/moved": {"ok": True, "blocked": False, "status": 200, "error": None},  # the redirect's target
@@ -154,9 +161,12 @@ def test_capture_outcomes(captures):
         "/blank": {"ok": False, "blocked": False, "status": 200, "error": "the page is blank"},
         "/picture": {"ok": True, "blocked": False, "status": 200, "error": None},  # has no text either
         "/download": {"ok": False, "blocked": False, "status": 200, "error": "the URL serves a file that is not a PDF"},
-        "/zip": {"ok": False, "blocked": False, "status": None, "error": "navigation failed"},
+        "/zip": {"ok": False, "blocked": False, "status": None, "error": "the site sends it as a file to download"},
         "/starts-a-download": {"ok": True, "blocked": False, "status": 200, "error": None},
         "/hang": {"ok": False, "blocked": False, "status": None, "error": "navigation failed"},
+        "/broken-off-paper": incomplete,
+        "/broken-off-compressed-paper": incomplete,
+        "/stalled-paper": incomplete,
         "refused": {"ok": False, "blocked": False, "status": None, "error": "navigation failed"},
     }
 
@@ -205,6 +215,33 @@ def test_a_page_that_scrolls_inside_an_element_is_shown_whole(captures):
     [picture] = pictures(captures["/app"])
     assert picture.size == (1100, 3100)
     assert picture.getpixel((900, 3050)) == (14 * 16, 16, 128)  # row 30
+
+
+def test_a_page_whose_tab_crashes_is_a_failure_at_once(chromium, monkeypatch):
+    read = Tab.read
+
+    async def read_while_the_tab_crashes(tab, **options):
+        browser = await tab.page.context.new_cdp_session(tab.page)
+        return (await asyncio.gather(read(tab, **options), browser.send("Page.crash")))[0]
+
+    monkeypatch.setattr(Tab, "read", read_while_the_tab_crashes)
+    begun = time.monotonic()
+    with LocalSite(ROUTES) as site:
+        [capture] = asyncio.run(capture_all({"/article": site.url("/article")})).values()
+    assert capture.error == "Error: the tab crashed" and time.monotonic() - begun < 30
+
+
+def test_a_picture_is_the_same_whatever_the_width_of_the_window(captures, chromium):
+    async def capture_in_wide_window(url):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chromium")
+            page = await browser.new_page(viewport={"width": 1700, "height": 800})
+            await page.goto(url)
+            return await Tab(page, await page.context.new_cdp_session(page)).read()
+
+    with LocalSite(ROUTES) as site:
+        [picture] = pictures(asyncio.run(capture_in_wide_window(site.url("/app"))))
+    assert picture.size == pictures(captures["/app"])[0].size
 
 
 def test_the_text_includes_shadow_roots(captures):

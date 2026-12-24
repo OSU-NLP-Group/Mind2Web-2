@@ -1,11 +1,11 @@
 // The app: its header, its dialogs, and the keyboard.
 
 import { html, render, useEffect, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
-import { Decisions, Dialog, Key, Notices, Pencil, count, hasFiles, webUrl } from "./parts.js";
+import { Copy, Decisions, Dialog, Key, Notices, Pencil, count, hasFiles, webUrl } from "./parts.js";
 import { Loupe } from "./loupe.js";
 import { Sheet, goTo, move } from "./sheet.js";
-import { addPage, allPages, capture, captureNow, closePage, connect, decide, followAddress, listed, openPage, pageOf, set, show,
-  showInChrome, state, stopCaptures, subscribe, underWay, undoLast } from "./store.js";
+import { addPage, allPages, capture, closePage, connect, decide, followAddress, listed, openPage, pageOf, set, show, showInChrome, skip,
+  state, subscribe, underWay, undoLast } from "./store.js";
 
 // ---------------------------------------------------------------- the header
 
@@ -69,14 +69,8 @@ function Header({ shown }) {
     </header>`;
 }
 
-/** What needs to be known in the sheet and at an open page alike: captures under way, and a server that is gone. */
-function Situation() {
-  if (!state.connected) {
-    return html`<div class="situation gone" role="alert">The app is not running any more. Start it again, and this page goes on by itself:${" "}
-      <code>uv run mind2web2 review ${state.agent}</code></div>`;
-  }
-  const problems = (state.tasks ?? []).filter((task) => task.problem);
-  if (problems.length) return html`<div class="situation gone" role="alert">${problems.map((task) => html`<p>${task.id}: ${task.problem}</p>`)}</div>`;
+/** The captures under way.  A page that waits for the person may not be listed, if another one is by now listed in its place. */
+function Captures() {
   const jobs = [...state.jobs.values()];
   const active = jobs.filter((job) => underWay(job.id));
   if (!active.length) return null;
@@ -89,17 +83,31 @@ function Situation() {
         ${waiting.length === 1 ? "One page waits for you in Chrome."
           : waiting.length ? `${waiting.length} pages wait for you in Chrome, one after the other.` : "Nothing needs you yet."}</span>
       <span class="space"></span>
-      ${waiting.length > 0 && !(state.open && waiting.some((job) => job.id === state.current)) && html`<button onClick=${() => showInChrome(pageOf(waiting[0].id))}>Show in Chrome</button>`}
-      <button onClick=${stopCaptures}>Stop</button>
+      ${waiting.length > 0 && !(state.open && waiting.some((job) => job.id === state.current)) && html`
+        <button onClick=${() => showInChrome(waiting[0].id)}>Show in Chrome</button>`}
+      <button onClick=${() => skip(active.map((job) => job.id))}>Stop</button>
     </div>`;
+}
+
+/** What needs to be known in the sheet and at an open page alike. */
+function Situation() {
+  if (!state.connected) {
+    return html`<div class="situation gone" role="alert"><span>The app is not running any more. Start it again, and this page goes on by itself:${" "}
+      <code>${state.command}</code></span><${Copy} text=${state.command} /></div>`;
+  }
+  const problems = (state.tasks ?? []).filter((task) => task.problem);
+  return html`
+    ${problems.map((task) => html`<div class="situation gone" role="alert" key=${task.id}>${task.id}: ${task.problem}</div>`)}
+    <${Captures} />`;
 }
 
 // ---------------------------------------------------------------- the dialogs
 
 const SHORTCUTS = [
   ["Arrow keys", "Go to another page"], ["Enter or Space", "Open the page"], ["Esc", "Back to all pages"],
-  ["A", "Keep the page as it is"], ["X", "Flag the page as wrong"], ["Z", "Undo the last decision"],
-  ["C", "Capture the page in Chrome; if it is open and waits for you there, capture what Chrome shows now"],
+  ["A", "Keep the page as it is"], ["X", "Flag the page as wrong"], ["U", "Take back what was decided about the page"],
+  ["Z", "Undo the last decision"], ["C", "Capture the page in Chrome, or go to its tab if it waits for you there"],
+  ["S", "Skip the capture that is under way"], ["F", "Store a file as the open page"],
   ["T", "Switch between the picture and the text"], ["O", "Open the page in this browser"],
   ["Shift with arrow keys", "Select several pages"], ["/", "Find a page or a task"], ["?", "Show these shortcuts"],
 ];
@@ -183,19 +191,22 @@ function pressed(event, sections) {
     const pages = chosen.filter(able);
     if (!pages.length) return;
     decide(decision, pages);
-    if (state.open) step(1); // on to the next one, as nothing is left to do here
+    if (state.open && decision !== "clear") step(1); // on to the next one, as nothing is left to do here
     set({ selected: new Set() });
   };
   const actions = {
     a: () => settle("accept", (each) => each.attention || each.status === "flagged"),
     x: () => settle("flag", (each) => each.file && each.status !== "flagged"),
+    u: () => settle("clear", (each) => ["accepted", "flagged"].includes(each.status)),
     c: () => {
-      if (state.open && page && underWay(page.id)?.state === "waiting") captureNow(page);
+      if (chosen.length === 1 && underWay(chosen[0].id)?.state === "waiting") showInChrome(chosen[0].id);
       else capture(chosen);
       set({ selected: new Set() });
     },
+    s: () => skip(chosen.filter(({ id }) => underWay(id)).map(({ id }) => id)),
+    f: () => state.open && document.querySelector("input[type=file]")?.click(),
     z: undo,
-    o: () => page && webUrl(page) && window.open(webUrl(page), "_blank", "noreferrer"),
+    o: () => page && webUrl(page.url) && window.open(page.url, "_blank", "noreferrer"),
     t: () => state.open && set({ asText: !state.asText }),
     "/": search,
     "?": () => set({ dialog: { name: "keys" } }),
@@ -252,6 +263,14 @@ for (const name of ["dragenter", "dragover", "drop"]) { // where no part of the 
     event.dataTransfer.dropEffect = "none";
   });
 }
+// The second click of a double click is meant for what was there before the first one, and not for what has taken its place
+addEventListener("click", (event) => {
+  if (event.detail < 2 || !event.target.closest?.("a, button")) return;
+  event.preventDefault();
+  event.stopPropagation();
+}, true);
+// The browser would offer a picture that is dragged as a file, and the page on which it is let go would be replaced with it
+addEventListener("dragstart", (event) => event.target.tagName === "IMG" && event.preventDefault());
 render(html`<${App} />`, document.body);
 if (!followAddress()) {
   await connect();

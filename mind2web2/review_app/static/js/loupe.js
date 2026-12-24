@@ -2,15 +2,16 @@
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
 import { Decisions, Key, LABELS, MarkOn, address, count, hasFiles, hasLeft, reasonOf, webUrl, when } from "./parts.js";
-import { answersOf, captureNow, closePage, fileUrl, openAgain, openPage, pageOf, set, showInChrome, skip, state, storeFiles, taskOf,
+import { answersOf, closePage, droppedFiles, fileUrl, openPage, pageOf, set, showInChrome, skip, state, storeFiles, taskOf,
   underWay } from "./store.js";
 
-const loaded = new Map(); // JSON files of pages, which never change, by their address
+const loaded = new Map(); // JSON files of pages, by their address
 
-function useFile(url) {
+function useFile(page, what) {
+  const url = fileUrl(page, what);
   const [, redraw] = useState(0);
   useEffect(() => {
-    if (!url || loaded.has(url)) return;
+    if (loaded.has(url) && page.time) return; // a file of an earlier version, without a time, can change
     fetch(url).then((response) => (response.ok ? response.json() : { problem: true }))
       .then((content) => { loaded.set(url, content); redraw((n) => n + 1); }, () => {});
   }, [url]);
@@ -91,7 +92,7 @@ function Screenshot({ page }) {
 }
 
 function Pdf({ page }) {
-  const sizes = useFile(fileUrl(page, "sizes"));
+  const sizes = useFile(page, "sizes");
   if (!sizes) return null;
   if (sizes.problem) return html`<p class="note">The PDF cannot be read.</p>`;
   const limit = state.judge.pdf_pages;
@@ -103,7 +104,7 @@ function Pdf({ page }) {
 }
 
 function Text({ page }) {
-  const text = useFile(fileUrl(page, "text"));
+  const text = useFile(page, "text");
   if (!text) return null;
   if (text.problem) return html`<p class="note">The text cannot be read.</p>`;
   if (!text.text.trim()) return html`<p class="note">The page has no text. The judge sees only its picture.</p>`;
@@ -114,10 +115,13 @@ function Text({ page }) {
 
 function StoreFile({ page }) {
   const input = useRef();
+  const store = ({ target }) => {
+    if (target.files.length) storeFiles(page, [...target.files].map((file) => [file.name, file]));
+    target.value = ""; // so that the same file can be chosen again
+  };
   return html`
-    <button onClick=${() => input.current.click()}>Store a file</button>
-    <input ref=${input} type="file" hidden multiple accept=".pdf,.mhtml,.mht,.html,.htm,.png,.jpg,.jpeg,.webp,.md,.txt"
-      onChange=${({ target }) => { if (target.files.length) storeFiles(page, target.files); target.value = ""; }} />`;
+    <button onClick=${() => input.current.click()}>Store a file <${Key}>F<//></button>
+    <input ref=${input} type="file" hidden multiple accept=".pdf,.mhtml,.mht,.html,.htm,.png,.jpg,.jpeg,.webp,.md,.txt" onChange=${store} />`;
 }
 
 function Unexposed({ page }) {
@@ -126,12 +130,8 @@ function Unexposed({ page }) {
     return html`
       <div class="print unexposed waiting">
         <h2>Waits for you in Chrome</h2>
-        ${job.elsewhere ? html`
-          <p>Chrome shows another page now, as often after a login. If the site asks for nothing more, press “Open the page again”. The page is then captured by itself.</p>
-          <p>If Chrome shows the content of this page, but at another address, press “Capture now”.</p>`
-          : html`
-          <p>${reasonOf(job)}. Pass the site’s check there, or log in. The page is captured as soon as it shows its content.</p>
-          <p>If it already does and nothing happens, press “Capture now”. If you cannot get to the content, skip the page.</p>`}
+        <p>${job.message}.</p>
+        <p>The blue panel in its tab says what to do there, and captures the tab when you tell it to. If you cannot get to the page, skip it.</p>
       </div>`;
   }
   if (job) return html`<div class=${`print unexposed ${job.state}`}><h2>${job.state === "loading" ? "Loading in Chrome" : "In line for Chrome"}</h2></div>`;
@@ -181,12 +181,9 @@ function PagePane({ page }) {
 /** What is known about the page, in a sentence. */
 function Standing({ page }) {
   const job = underWay(page.id);
-  if (job?.state === "waiting") {
-    return html`<p class="standing you">${job.by_hand ? "Chrome shows this page. Make it look as it should, and then press “Capture now”."
-      : job.elsewhere ? "Chrome shows another page now, as often after a login." : "Chrome shows this page, and the site asks for a person."}</p>`;
-  }
+  if (job?.state === "waiting") return html`<p class="standing you">Waits for you in Chrome. ${job.message}.</p>`;
   if (job) return html`<p class="standing">${job.state === "loading" ? "Chrome is loading this page." : "This page is in line for Chrome."}</p>`;
-  const elsewhere = page.final_url && html` The site led to <a href=${page.final_url} target="_blank" rel="noreferrer">${page.final_url}</a>.`;
+  const elsewhere = page.final_url && html` The site led to <a href=${webUrl(page.final_url)} target="_blank" rel="noreferrer">${page.final_url}</a>.`;
   if (page.status === "accepted") return html`<p class="standing">You keep this page as it is.${elsewhere}</p>`;
   if (page.status === "flagged") return html`<p class="standing you">You flagged this page as wrong. The judge gets it as it is until it is captured again.</p>`;
   if (page.status === "ready") return html`<p class="standing">Nothing seems wrong with this page.${elsewhere}</p>`;
@@ -229,9 +226,10 @@ export function Loupe({ order }) {
     setDropping(true);
   };
   const drop = (event) => {
-    event.preventDefault();
     setDropping(false);
-    if (event.dataTransfer.files.length) storeFiles(page, event.dataTransfer.files);
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    storeFiles(page, droppedFiles(event));
   };
   return html`
     <main class="loupe" onDragEnter=${drag} onDragOver=${drag} onDrop=${drop}
@@ -239,16 +237,13 @@ export function Loupe({ order }) {
       <header class="head">
         <button class="back" onClick=${closePage} aria-label="Back to all pages"><svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" /></svg><${Key}>Esc<//></button>
         <div class="about">
-          <h1><a href=${webUrl(page)} target="_blank" rel="noreferrer" title="Open the page in this browser"><b>${site}</b>${path}</a></h1>
+          <h1><a href=${webUrl(page.url)} target="_blank" rel="noreferrer" title="Open the page in this browser"><b>${site}</b>${path}</a></h1>
           <${Standing} page=${page} />
         </div>
         <div class="actions">
           ${job ? html`
-              <button onClick=${() => skip(page)}>Skip</button>
-              ${job.state === "waiting" && html`
-                <button onClick=${() => showInChrome(page)}>Show in Chrome</button>
-                <button class=${job.elsewhere ? "" : "primary"} onClick=${() => captureNow(page)}>Capture now <${Key}>C<//></button>
-                ${job.elsewhere && html`<button class="primary" onClick=${() => openAgain(page)}>Open the page again</button>`}`}`
+              <button onClick=${() => skip([page.id])}>Skip <${Key}>S<//></button>
+              ${job.state === "waiting" && html`<button class="primary" onClick=${() => showInChrome(page.id)}>Show in Chrome <${Key}>C<//></button>`}`
             : html`${page.file && html`<${StoreFile} page=${page} />`}<${Decisions} pages=${[page]} />`}
         </div>
       </header>

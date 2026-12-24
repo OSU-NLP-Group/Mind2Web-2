@@ -49,6 +49,7 @@ dev = [
 include = ["mind2web2*"]
 
 [tool.setuptools.package-data]
+"mind2web2" = ["capture_panel.js"]
 "mind2web2.review_app" = ["static/**/*"]
 
 [tool.pytest.ini_options]

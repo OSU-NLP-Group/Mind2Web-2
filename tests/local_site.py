@@ -15,6 +15,7 @@ HTML = {"Content-Type": "text/html; charset=utf-8"}
 class Route:
     """A scripted response: sent ``delay`` seconds after the request arrives.
 
+    In the middle of its body, it pauses for ``pause`` seconds, or ``breaks_off``.
     ``respond``, if set, picks the response from the request instead
     (for example by its cookies).
     """
@@ -23,6 +24,8 @@ class Route:
     body: bytes = b""
     headers: Dict[str, str] = field(default_factory=lambda: dict(HTML))
     delay: float = 0.0
+    pause: float = 0.0
+    breaks_off: bool = False
     respond: Optional[Callable[[BaseHTTPRequestHandler], "Route"]] = None
 
 
@@ -42,7 +45,7 @@ class LocalSite:
                 path = self.path.split("?")[0]
                 site.requests.append((path, dict(self.headers.items())))
                 route = site.routes.get(path) or Route(404, b"<title>Not found</title>Not found")
-                if route.respond is not None:
+                while route.respond is not None:
                     route = route.respond(self)
                 time.sleep(route.delay)
                 try:
@@ -51,7 +54,11 @@ class LocalSite:
                         self.send_header(name, value)
                     self.send_header("Content-Length", str(len(route.body)))
                     self.end_headers()
-                    self.wfile.write(route.body)
+                    middle = len(route.body) // 2
+                    self.wfile.write(route.body[:middle])
+                    time.sleep(route.pause)
+                    if not route.breaks_off:
+                        self.wfile.write(route.body[middle:])
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # the client gave up waiting
 

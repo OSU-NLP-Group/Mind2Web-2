@@ -1,16 +1,16 @@
 // The contact sheet: every page as a small picture, by task.
 
 import { html, Component, useEffect, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
-import { LABELS, Mark, MarkOn, address, count, hasFiles, hasLeft, reasonOf } from "./parts.js";
-import { allPages, fileUrl, notify, openPage, pageOf, set, show, state, storeFiles, underWay } from "./store.js";
+import { Copy, LABELS, Mark, MarkOn, address, count, hasFiles, hasLeft, reasonOf } from "./parts.js";
+import { allPages, droppedFiles, fileUrl, notify, openPage, pageOf, set, show, state, storeFiles, underWay } from "./store.js";
 
 /** What a tile says on the page's picture, or instead of it, and whose word that is. */
 function wordOn(page, job, dropping) {
   if (dropping) return ["you", "Store the file as this page"];
-  if (job?.state === "waiting") return ["you", job.by_hand ? "Ready for you in Chrome" : "Waits for you in Chrome"];
+  if (job?.state === "waiting") return ["you", "Waits for you in Chrome"];
   if (job?.state === "loading") return ["work", "Loading in Chrome"];
   if (job?.state === "queued") return ["work", "In line"];
-  if (!page.file) return ["program", LABELS[page.status === "accepted" ? "accepted" : page.status]];
+  if (!page.file) return ["program", LABELS[page.status]];
   if (page.attention && page.status !== "flagged") return ["program", LABELS[page.status]];
   if (page.status === "missing") return ["quiet", LABELS.missing];
   return [null, ""];
@@ -30,7 +30,7 @@ class Tile extends Component {
         aria-label=${`${site}${path}: ${word || LABELS[page.status]}`} title=${page.url} onClick=${(event) => onPick(event, page)}>
         <span class=${`frame ${page.file ? "" : "unexposed"} ${dropping ? "waiting" : job ? job.state : ""}`}>
           ${page.file ? html`<img class=${fresh ? "fresh" : ""} key=${page.file} src=${fileUrl(page, "thumbnail")} alt=""
-              loading="lazy" decoding="async" draggable=${false} />`
+              loading="lazy" decoding="async" />`
             : html`<span class="reason"><b>${word}</b>${!job && !dropping && !["accepted", "pending"].includes(page.status) && html`<span>${reasonOf(page)}</span>`}
                 <q>${page.cited_for}</q></span>`}
           ${page.file && word && html`<span class=${`word ${whose}`}>${word}</span>`}
@@ -129,13 +129,9 @@ function Rail({ sections, at }) {
     </nav>`;
 }
 
-function Copyable({ children }) {
-  const copy = () => navigator.clipboard.writeText(children).then(() => notify("Copied the command"));
-  return html`<p class="command"><code>${children}</code><button onClick=${copy}>Copy</button></p>`;
-}
-
 function Nothing() {
   const total = allPages().length;
+  const command = `uv run mind2web2 evaluate ${state.agent}`;
   if (state.query) {
     return html`<div class="nothing"><h2>No page or task matches “${state.query}”</h2>
       <button onClick=${() => set({ query: "" })}>Clear the search</button></div>`;
@@ -149,7 +145,7 @@ function Nothing() {
       <${Mark} kind="accepted" drawn />
       <h2>${total === 1 ? "The page is ready" : `All ${total.toLocaleString("en")} pages are ready`}</h2>
       <p>Look over them once more if you like: a page can be wrong although nothing seems wrong with it, for example if a cookie banner hides it. Then evaluate the answers.</p>
-      <${Copyable}>uv run mind2web2 evaluate ${state.agent}<//>
+      <p class="command"><code>${command}</code><${Copy} text=${command} /></p>
       <button onClick=${() => show({ filter: "all" })}>Show all pages</button>
     </div>`;
 }
@@ -181,10 +177,9 @@ export function Sheet({ sections }) {
   };
   const drop = (event) => {
     setOver(null);
-    const { files } = event.dataTransfer;
-    if (!files.length) return;
+    if (!hasFiles(event)) return;
     event.preventDefault();
-    if (pageAt(event)) storeFiles(pageAt(event), files);
+    if (pageAt(event)) storeFiles(pageAt(event), droppedFiles(event));
     else notify("Drop the file on the page that it shows", { problem: true });
   };
   if (!sections.length) return html`<main class="sheet"><${Nothing} /></main>`;

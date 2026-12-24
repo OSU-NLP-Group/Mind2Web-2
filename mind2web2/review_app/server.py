@@ -13,13 +13,14 @@ import json
 import logging
 import mimetypes
 import os
+import shlex
 import socket
 import tempfile
 import threading
 import webbrowser
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
+from pathlib import Path, PurePosixPath
+from typing import Any, AsyncIterator, Callable, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, UploadFile
@@ -28,11 +29,12 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel
 
-from ..capture_files import read_files
+from ..capture_files import hint, read_files
 from ..capture_window import CaptureWindow, Job, WindowError
 from ..citations import Line
 from ..config import EvaluatorConfig
 from ..review import AgentPages, CapturedPage, Decision, PageNotFound, agent_names
+from ..thumbnails import top_of_page
 from ..utils.cache_filesys import CacheFileSys, Entry
 from ..utils.page_info_retrieval import Capture
 from ..utils.pdf import MAX_IMAGE_PAGES, pdf_page_image, pdf_pages, pdf_sizes
@@ -57,14 +59,16 @@ logger = logging.getLogger(__name__)
 class Desk:
     """What every open page of the app shares: the agents' pages, and the browser window that captures some of them."""
 
-    def __init__(self, cache_dir: Path, answers_dir: Path, **window_options):
+    def __init__(self, cache_dir: Path, answers_dir: Path, command: str, **window_options):
         self.cache_dir = cache_dir
         self.answers_dir = answers_dir
+        self.command = command
         self.config = EvaluatorConfig()
         self.closing = False
         self.window = CaptureWindow(self._store, logger, lambda job: self.tell(), **window_options)
         self._pages: Dict[str, AgentPages] = {}
         self._asking: Dict[str, asyncio.Lock] = {}
+        self._tasks: Dict[Tuple[str, str], Tuple[Hashable, Dict[str, Any]]] = {}  # as told last, with the states then
         self._news = asyncio.Event()
 
     def agents(self) -> List[str]:
@@ -90,22 +94,37 @@ class Desk:
     async def events(self, agent: str) -> AsyncIterator[str]:
         """Everything about an agent's pages, and from then on what changes."""
         config = self.config
-        yield _event("agent", {"agent": agent, "agents": self.agents(), "judge": {
+        yield _event("agent", {"agent": agent, "agents": self.agents(), "command": self.command, "judge": {
             "width": config.image_max_width, "height": config.image_max_height, "pdf_pages": MAX_IMAGE_PAGES}})
-        known: Dict[str, Any] = {}
-        jobs: Optional[List[Dict[str, Any]]] = None  # told also if there are none: the page may know of some from before
+        # Tasks and jobs are told also if there are none, since the page waits for them, or may know of some from before
+        known: Optional[Dict[str, Hashable]] = None
+        jobs: Optional[List[Dict[str, Any]]] = None
         while not self.closing:
             news = self._news
-            if (changes := await self.ask(agent, lambda pages: _changes(pages, known))) is not None:
-                yield _event("tasks", changes)
-            told, jobs = jobs, [{"id": page.id, "state": job.state, "message": job.message, "by_hand": job.by_hand,
-                                 "elsewhere": job.elsewhere} for job, page in self._jobs(agent)]
+            states = await self.ask(agent, _states)
+            if states != known:
+                changed = [await self._task(agent, task_id, state) for task_id, state in states.items()
+                           if known is None or known.get(task_id) != state]
+                known = states
+                yield _event("tasks", {"order": list(states), "changed": changed})
+            told, jobs = jobs, [{"id": page.id, "state": job.state, "message": job.message}
+                                for job, page in self._jobs(agent)]
             if jobs != told:
                 yield _event("jobs", jobs)
             try:
                 await asyncio.wait_for(news.wait(), LOOK_EVERY)
             except TimeoutError:
                 pass
+
+    async def _task(self, agent: str, task_id: str, state: Hashable) -> Dict[str, Any]:
+        """What the open pages are told about a task in this state.
+
+        Each task is a question of its own, so that a decision need not wait for
+        all of them.  A page that is looked at again needs all, so they are kept.
+        """
+        if self._tasks.get((agent, task_id), (None,))[0] != state:
+            self._tasks[agent, task_id] = (state, await self.ask(agent, lambda pages: _task(pages, task_id)))
+        return self._tasks[agent, task_id][1]
 
     # ------------------------------------------------------------------ captures
 
@@ -119,9 +138,10 @@ class Desk:
         finally:
             self.tell()
 
-    def under_way(self, agent: str, ids: Optional[List[str]] = None) -> List[Job]:
-        """The agent's captures under way, all of them or those of some pages."""
-        return [job for job, page in self._jobs(agent) if not job.over and (ids is None or page.id in ids)]
+    def under_way(self, agent: str, ids: Iterable[str]) -> List[Job]:
+        """The captures of these pages that are under way."""
+        ids = set(ids)
+        return [job for job, page in self._jobs(agent) if not job.over and page.id in ids]
 
     def _jobs(self, agent: str) -> List[Tuple[Job, CapturedPage]]:
         return [(job, job.owner[1]) for job in self.window.jobs if job.owner[0] == agent]
@@ -147,16 +167,9 @@ def _event(name: str, data: Any) -> str:
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _changes(pages: AgentPages, known: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The tasks that are not as ``known`` has them, which is brought up to date; ``None`` if there are none."""
-    order = pages.task_ids()
-    states = {task_id: pages.state(task_id) for task_id in order}
-    if states == known:
-        return None
-    changed = [task_id for task_id in order if known.get(task_id) != states[task_id]]
-    known.clear()
-    known.update(states)
-    return {"order": order, "changed": [_task(pages, task_id) for task_id in changed]}
+def _states(pages: AgentPages) -> Dict[str, Hashable]:
+    """The state of each task, which changes with its pages."""
+    return {task_id: pages.state(task_id) for task_id in pages.task_ids()}
 
 
 def _task(pages: AgentPages, task_id: str) -> Dict[str, Any]:
@@ -209,20 +222,6 @@ def _kept(entry: Entry) -> Dict[str, str]:
     return {"Cache-Control": "private, max-age=31536000, immutable" if entry.time else "no-cache"}
 
 
-def _thumbnail(cache: CacheFileSys, entry: Entry) -> bytes:
-    """The top of the page as a small JPEG."""
-    width, height = THUMBNAIL
-    if entry.type == "pdf":
-        image = pdf_page_image(cache.pdf(entry), 0, width)
-    else:
-        image = Image.open(io.BytesIO(cache.screenshot(entry)))
-        image.draft("RGB", (width, round(image.height * width / image.width)))  # decodes it at a smaller scale
-        bottom = min(image.height, round(image.width * height / width))
-        image = image.convert("RGB").crop((0, 0, image.width, bottom))
-        image = image.resize((width, max(1, round(bottom * width / image.width))), Image.LANCZOS)
-    return _jpeg(image.crop((0, 0, width, min(image.height, height))), quality=75)
-
-
 def _jpeg(image: Image.Image, quality: int) -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=quality, optimize=True)
@@ -240,6 +239,15 @@ def _text(cache: CacheFileSys, entry: Entry, max_bytes: int) -> Dict[str, Any]:
 # ------------------------------------------------------------------ the app
 
 
+class _AppFiles(StaticFiles):
+    """The app's own files, for which the browser asks every time whether they have changed, as with a new version."""
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 class PagesRequest(BaseModel):
     agent: str
     ids: List[str]
@@ -252,8 +260,11 @@ class NewPage(BaseModel):
 
 
 def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
-               **window_options) -> FastAPI:
-    """The app for the agents in these directories, which opens with the pages of the agent ``start``."""
+               command: str = "uv run mind2web2 review", **window_options) -> FastAPI:
+    """The app for the agents in these directories, which opens with the pages of the agent ``start``.
+
+    ``command`` starts it, which it tells once it has been stopped.
+    """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -261,7 +272,7 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
         await desk.close()
 
     app = FastAPI(title="Mind2Web 2: page review", lifespan=lifespan)
-    desk = app.state.desk = Desk(Path(cache_dir), Path(answers_dir), **window_options)
+    desk = app.state.desk = Desk(Path(cache_dir), Path(answers_dir), command, **window_options)
     drawing = asyncio.Semaphore(4)  # images take much memory while they are scaled
 
     @app.exception_handler(PageNotFound)
@@ -307,7 +318,8 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
     async def thumbnail(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file)
         async with drawing:
-            return Response(await asyncio.to_thread(_thumbnail, cache, entry), media_type="image/jpeg", headers=_kept(entry))
+            data = await asyncio.to_thread(lambda: _jpeg(top_of_page(cache, entry, *THUMBNAIL), quality=75))
+        return Response(data, media_type="image/jpeg", headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/screenshot")
     async def screenshot(agent: str, task: str, file: str):
@@ -362,34 +374,32 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
         desk.tell()
         return {"id": page.id}
 
-    @app.post("/api/store", status_code=204)
+    @app.post("/api/store")
     async def store(agent: str, id: str, files: List[UploadFile]):
-        [page] = await desk.ask(agent, lambda pages: pages.by_ids([id]))
+        """Those of a folder have their path from there as name, such as ``page_files/picture.png``."""
+        [page] = await desk.ask(agent, lambda pages: [pages.meant(id, page) for page in pages.by_ids([id])])
         with tempfile.TemporaryDirectory() as directory:
-            paths = []
+            names, folder = {}, {}
             for number, file in enumerate(files):
-                paths.append(Path(directory) / f"{number}{Path(file.filename or '').suffix.lower()}")
-                paths[-1].write_bytes(await file.read())
-            capture = await read_files(paths, names={path: file.filename for path, file in zip(paths, files)})
+                name = PurePosixPath(file.filename or "")
+                path = Path(directory) / f"{number}{name.suffix.lower()}"
+                path.write_bytes(await file.read())
+                if len(name.parts) > 1:
+                    folder[str(name)] = path
+                else:
+                    names[path] = str(name)
+            capture = await read_files(list(names), folder, names)
+            advice = hint(list(names), folder)
         await desk.window.skip(desk.under_way(agent, [id]))  # which would replace what the person stores
         await desk.ask(agent, lambda pages: pages.store(page, capture, confirmed=True))
         desk.tell()
+        return {"hint": advice}
 
     # ---- captures
 
     @app.post("/api/capture", status_code=204)
     async def capture(request: PagesRequest):
         await desk.capture(request.agent, request.ids)
-
-    @app.post("/api/capture/now", status_code=204)
-    async def capture_now(request: PagesRequest):
-        for job in desk.under_way(request.agent, request.ids):
-            desk.window.confirm(job)
-
-    @app.post("/api/capture/again", status_code=204)
-    async def open_again(request: PagesRequest):
-        for job in desk.under_way(request.agent, request.ids):
-            await desk.window.reopen(job)
 
     @app.post("/api/capture/show", status_code=204)
     async def show(request: PagesRequest):
@@ -398,9 +408,9 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
 
     @app.post("/api/capture/skip", status_code=204)
     async def skip(request: PagesRequest):
-        await desk.window.skip(desk.under_way(request.agent, request.ids or None))
+        await desk.window.skip(desk.under_way(request.agent, request.ids))
 
-    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+    app.mount("/", _AppFiles(directory=STATIC_DIR, html=True), name="static")
     app.add_middleware(LocalRequestGuard, allowed_hosts=allowed_hosts)
     return app
 
@@ -424,22 +434,25 @@ class _Server(uvicorn.Server):
 
 
 def serve(cache_dir: Path, answers_dir: Path, start: str, host: str = "127.0.0.1", port: Optional[int] = None,
-          open_browser: bool = True) -> None:
+          open_browser: bool = True, command: Sequence[str] = ()) -> None:
     """Run the app until it is interrupted, at ``port``, or at :data:`PORT` or else any other port that is free.
 
+    ``command`` is the one that has been run, without a port.
     Raises ``OSError`` if ``port`` is not free.
     """
     wildcard = host in ("0.0.0.0", "::")
     listening = _listen(host, port)
     address = "127.0.0.1" if wildcard else f"[{host}]" if ":" in host else host
-    url = f"http://{address}:{listening.getsockname()[1]}"
+    port = listening.getsockname()[1]
+    url = f"http://{address}:{port}"
+    again = shlex.join([*command, *(["--port", str(port)] if port != PORT else [])])  # so that open pages find it
 
     def started() -> None:
         print(f"The app is at {url}\nPress Ctrl+C to stop it.", flush=True)
         if open_browser:  # in a thread, since some browsers let the caller wait until they are closed
             threading.Thread(target=_open_browser, args=[url], daemon=True).start()
 
-    app = create_app(cache_dir, answers_dir, start, [*LOOPBACK_HOSTS, ANY_ADDRESS if wildcard else host])
+    app = create_app(cache_dir, answers_dir, start, [*LOOPBACK_HOSTS, ANY_ADDRESS if wildcard else host], again)
     try:
         _Server(uvicorn.Config(app, log_level="warning"), started).run(sockets=[listening])
     except KeyboardInterrupt:  # Ctrl+C, which uvicorn passes on once the server has stopped
