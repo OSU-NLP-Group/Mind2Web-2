@@ -1,6 +1,6 @@
 """Browser capture of web pages with patchright.
 
-:class:`BatchBrowserManager` shares one Chromium browser between concurrent
+:class:`BatchBrowserManager` shares a Chromium browser between concurrent
 captures.  :meth:`BatchBrowserManager.capture` opens a URL and returns a
 :class:`Capture`: the page's text and a screenshot of it, or the file if the
 URL serves a PDF, or the reason why the capture failed.
@@ -15,11 +15,11 @@ import sys
 import time
 from dataclasses import dataclass
 from logging import Logger
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import html2text
 from PIL import Image
-from patchright.async_api import Browser, BrowserContext, CDPSession, Page, async_playwright
+from patchright.async_api import Browser, BrowserContext, CDPSession, Page, Playwright, async_playwright
 from patchright.async_api import Error as PlaywrightError
 from patchright.async_api import TimeoutError as PlaywrightTimeoutError
 
@@ -50,7 +50,7 @@ SHORT_PAGE_CHARS = 3000
 _BLOCK_TITLE = re.compile(
     r"^\s*(just a moment|(checking|verifying) your browser|attention required|access denied|"
     r"access to this page has been denied|pardon our interruption|verify you are (a )?human|"
-    r"are you a robot|robot or human)", re.IGNORECASE)
+    r"are you a robot|robot or human|reddit - prove your humanity)", re.IGNORECASE)
 # Wording of bot checks and access-denied pages
 _BLOCK_TEXT = re.compile(
     r"(verify|confirm) (that )?you are (a )?human|are you a robot|(you are|you're) not a robot|"
@@ -58,8 +58,11 @@ _BLOCK_TEXT = re.compile(
     r"you have been blocked|request unsuccessful\. incapsula|complete the (security )?check|"
     r"automated access to amazon data", re.IGNORECASE)
 # JavaScript bot checks that a real browser usually passes by itself within seconds
-_JS_CHALLENGE_TITLE = re.compile(r"just a moment|checking your browser", re.IGNORECASE)
+_JS_CHALLENGE_TITLE = re.compile(r"just a moment|(checking|verifying) your browser", re.IGNORECASE)
 CHALLENGE_SECONDS = 15
+
+MAX_ISOLATED_PAGES = 3
+"""How many pages may be open at once in a browser in which each site has a process of its own."""
 
 # These run in the page.  They return at once, since timers do not run in a page that may not run scripts.
 # Scrolls to a position, and returns the height in view, the height there is to scroll through, and the height of a
@@ -170,13 +173,85 @@ class Capture:
         return self.error is None
 
 
-class BatchBrowserManager:
-    """One shared Chromium browser for concurrent captures.
+class _SharedBrowser:
+    """A browser for several pages at once, launched for the first one, and anew after it disconnected.
 
-    It is the full browser with its own identity also when ``headless``, that
-    is, without a window: sites refuse the reduced "headless shell", which
-    patchright starts by default, and browsers whose user agent does not match
-    how they behave.
+    It is the full browser also when ``headless``, that is, without a window:
+    sites refuse the reduced "headless shell", which patchright starts by
+    default, and browsers whose user agent tells that they have no window.
+
+    Unless ``isolate_sites``, the sites in a page share processes.  Otherwise each
+    has one of its own, also every advertisement: 130 processes and 16 GB for five
+    news pages.  With ``set_per_page``, the language and the user agent are set
+    for each page rather than for the whole browser.
+    """
+
+    def __init__(self, headless: bool, max_pages: int, isolate_sites: bool = False, set_per_page: bool = False):
+        self.headless = headless
+        self.isolate_sites = isolate_sites
+        self.set_per_page = set_per_page
+        self.slots = asyncio.Semaphore(min(max_pages, MAX_ISOLATED_PAGES) if isolate_sites else max_pages)
+        self.context_options: Dict[str, Any] = {"viewport": WINDOW, "ignore_https_errors": True}
+        self._playwright: Optional[Playwright] = None
+        self._browser: Optional[Browser] = None
+        self._lock = asyncio.Lock()
+
+    async def running(self) -> Browser:
+        """The browser, launched if necessary; raises :class:`BrowserNotInstalled` if there is none."""
+        async with self._lock:
+            if self._browser is not None and not self._browser.is_connected():
+                await self._close()
+            if self._browser is None:
+                try:
+                    self._browser = await self._launch()
+                except BaseException as exc:
+                    await self._close()
+                    if isinstance(exc, PlaywrightError) and "Executable doesn't exist" in exc.message:
+                        raise BrowserNotInstalled from exc
+                    raise
+            return self._browser
+
+    async def _launch(self) -> Browser:
+        self._playwright = await async_playwright().start()
+
+        async def launch(*args: str) -> Browser:
+            return await self._playwright.chromium.launch(
+                headless=self.headless,
+                channel="chromium",  # the full browser also without a window
+                chromium_sandbox=sys.platform != "linux",  # containers and some distributions do not support it
+                args=args,
+            )
+
+        # Cloudflare's bot check fails unless it has a process of its own
+        args = [] if self.isolate_sites else ["--disable-site-isolation-trials",
+                                              "--isolate-origins=https://challenges.cloudflare.com"]
+        browser = await launch(*args)
+        version = await (await browser.new_browser_cdp_session()).send("Browser.getVersion")
+        user_agent = version["userAgent"].replace("HeadlessChrome", "Chrome")
+        if self.set_per_page:
+            self.context_options |= {"locale": "en-US", "user_agent": user_agent}
+            return browser
+        await browser.close()
+        return await launch("--accept-lang=en-US,en", f"--user-agent={user_agent}", *args)
+
+    async def stop(self) -> None:
+        async with self._lock:
+            await self._close()
+
+    async def _close(self) -> None:
+        """Close the browser and the driver; each step is bounded so that a hung browser cannot block shutdown."""
+        browser, playwright = self._browser, self._playwright
+        self._browser = self._playwright = None
+        for close in ((browser.close if browser else None), (playwright.stop if playwright else None)):
+            if close is not None:
+                try:
+                    await asyncio.wait_for(close(), 15)
+                except Exception:
+                    pass
+
+
+class BatchBrowserManager:
+    """Captures pages concurrently in one shared browser, and in others those that a site refuses it.
 
     At most ``max_concurrent_pages`` captures run at once; the others wait for
     a slot.  Each attempt gets a fresh browser context and is bounded by
@@ -190,10 +265,13 @@ class BatchBrowserManager:
 
     * the page did not load (DNS or connection errors, a file other than a PDF,
       no HTML received within ``navigation_timeout``);
-    * the site refused the browser (see :func:`detect_block`);
     * the server answered with HTTP 429 (Too Many Requests) or a 5xx status
       and a page with less text than :data:`SHORT_PAGE_CHARS`, an error page;
     * the page stayed blank.
+
+    Sites differ in the browsers that they refuse.  A page that was refused (see
+    :func:`detect_block`) is therefore tried in the next kind of browser (see
+    :class:`_SharedBrowser`), which is started when it is first needed.
 
     A page that is still loading after a while is captured as far as it has
     loaded.  Pages with other statuses, such as 404, are captured as they
@@ -202,16 +280,12 @@ class BatchBrowserManager:
 
     def __init__(self, headless: bool = True, max_retries: int = 3, max_concurrent_pages: int = 10,
                  page_timeout: float = 90.0, navigation_timeout: float = 30.0):
-        self.headless = headless
         self.max_retries = max(1, max_retries)
-        self.max_concurrent_pages = max_concurrent_pages
         self.page_timeout = page_timeout
         self.navigation_timeout = navigation_timeout
-        self.playwright = None
-        self.browser: Optional[Browser] = None
-        self._user_agent = ""
-        self._browser_lock = asyncio.Lock()
-        self._page_semaphore = asyncio.Semaphore(max_concurrent_pages)
+        self._browsers = [_SharedBrowser(headless, max_concurrent_pages),
+                          _SharedBrowser(headless, max_concurrent_pages, isolate_sites=True),
+                          _SharedBrowser(headless, max_concurrent_pages, set_per_page=True)]
 
     async def __aenter__(self):
         await self.start()
@@ -222,52 +296,32 @@ class BatchBrowserManager:
 
     async def start(self):
         """Launch the browser if it is not running; raises :class:`BrowserNotInstalled` if there is none."""
-        if self.browser is not None:
-            return
-        self.playwright = await async_playwright().start()
-        try:
-            browser = await self.playwright.chromium.launch(
-                headless=self.headless,
-                channel="chromium",  # the full browser also without a window
-                chromium_sandbox=sys.platform != "linux",  # containers and some distributions do not support it
-                # Otherwise each site embedded in a page has a process of its own: hundreds for a few pages with ads
-                args=["--disable-site-isolation-trials"],
-            )
-            version = await (await browser.new_browser_cdp_session()).send("Browser.getVersion")
-        except BaseException as exc:
-            await self.stop()
-            if isinstance(exc, PlaywrightError) and "Executable doesn't exist" in exc.message:
-                raise BrowserNotInstalled from exc
-            raise
-        self._user_agent = version["userAgent"].replace("HeadlessChrome", "Chrome")
-        self.browser = browser
+        await self._browsers[0].running()
 
     async def stop(self):
-        """Close the browser and the driver; each step is bounded so that a hung browser cannot block shutdown."""
-        browser, playwright = self.browser, self.playwright
-        self.browser = self.playwright = None
-        for close in ((browser.close if browser else None), (playwright.stop if playwright else None)):
-            if close is not None:
-                try:
-                    await asyncio.wait_for(close(), 15)
-                except Exception:
-                    pass
+        """Close the browsers."""
+        await asyncio.gather(*(browser.stop() for browser in self._browsers))
 
     async def capture(self, url: str, logger: Logger) -> Capture:
         """Open ``url`` and capture what it shows; see :class:`Capture`."""
-        async with self._page_semaphore:
+        for browser in self._browsers:
+            capture = await self._capture_with(browser, url, logger)
+            if not capture.blocked:
+                break
+            logger.info(f"The site refused the browser ({capture.error}): {url}")
+        return capture
+
+    async def _capture_with(self, browser: _SharedBrowser, url: str, logger: Logger) -> Capture:
+        async with browser.slots:
             logger.info(f"Capturing {url}")
             error = "not attempted"
             attempt, repeated = 1, False
             while attempt <= self.max_retries:
-                async with self._browser_lock:
-                    await self.start()
-                browser = self.browser
+                running = await browser.running()
                 context: Optional[BrowserContext] = None
                 try:
                     async with asyncio.timeout(self.page_timeout):
-                        context = await browser.new_context(user_agent=self._user_agent, viewport=WINDOW,
-                                                            locale="en-US", ignore_https_errors=True)
+                        context = await running.new_context(**browser.context_options)
                         return await self._capture_in(context, url, logger)
                 except TimeoutError:
                     error = f"timed out after {self.page_timeout:.0f}s"
@@ -279,16 +333,11 @@ class BatchBrowserManager:
                             await asyncio.wait_for(context.close(), 10)
                         except Exception:
                             pass
-                if not browser.is_connected():
-                    async with self._browser_lock:
-                        if self.browser is browser:
-                            logger.warning("Browser disconnected; it will be restarted")
-                            await self.stop()
-                    if not repeated:  # the shared browser failed, possibly because of another page
-                        repeated = True
-                        logger.warning(f"Attempt {attempt}/{self.max_retries} for {url} is repeated "
-                                       f"because the browser disconnected: {error}")
-                        continue
+                if not running.is_connected() and not repeated:  # it failed, possibly because of another page
+                    repeated = True
+                    logger.warning(f"Attempt {attempt}/{self.max_retries} for {url} is repeated "
+                                   f"because the browser disconnected: {error}")
+                    continue
                 logger.warning(f"Attempt {attempt}/{self.max_retries} failed for {url}: {error}")
                 attempt += 1
             return Capture(error=error)

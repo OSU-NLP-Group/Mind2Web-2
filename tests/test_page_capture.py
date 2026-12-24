@@ -20,23 +20,31 @@ LOGGER = logging.getLogger("test")
 
 NAVIGATION_TIMEOUT = 8
 """Seconds; generous, so that a loaded machine still loads the local pages in time."""
-CHALLENGE_SECONDS = 9
-"""When the local bot check passes: later than a page with little text is captured (at most 8.6 s after it
-loads), so that the capture shows the content only if it waits for the check."""
+WAITS = {"TEXT_SECONDS": 1, "IMAGE_SECONDS": 1, "CHALLENGE_SECONDS": 10}
+"""How long the captures wait for what the local pages show at once or never."""
+CHALLENGE_SECONDS = 4
+"""When the local bot check passes: later than a page with little text is captured, so that the capture shows
+the content only if it waits for the check."""
 
 ARTICLE = ("<html><head><title>Article</title></head><body><h1>Mind2Web 2</h1>"
            + "<p>Agentic search systems are evaluated with rubric trees.</p>" * 80
            + "<p>Some sites ask you to verify you are a human.</p></body></html>").encode()
 
 
-def challenge(handler) -> Route:
+def challenge(title: str) -> Route:
     """A bot check that passes by itself: a 403 page that, after :data:`CHALLENGE_SECONDS`, sets a
     cookie and reloads into the content."""
-    if "passed=1" in (handler.headers.get("Cookie") or ""):
-        return Route(body=ARTICLE)
-    return Route(403, b"<html><head><title>Just a moment...</title></head><body>Checking your browser"
-                      b"<script>setTimeout(() => { document.cookie = 'passed=1; path=/'; location.reload(); }, "
-                      + str(CHALLENGE_SECONDS * 1000).encode() + b")</script></body></html>")
+    def respond(handler) -> Route:
+        if "passed=1" in (handler.headers.get("Cookie") or ""):
+            return Route(body=ARTICLE)
+        return Route(403, f"<title>{title}</title><script>setTimeout(() => {{ document.cookie = 'passed=1; path=/'; "
+                          f"location.reload(); }}, {CHALLENGE_SECONDS * 1000})</script>One moment".encode())
+    return Route(respond=respond)
+
+
+def for_browsers_with(name: str, value: str) -> Route:
+    """The article for a browser that sends this header, and a refusal for the others."""
+    return Route(respond=lambda handler: Route(body=ARTICLE) if handler.headers.get(name) == value else Route(403))
 
 
 PDF = pdf_bytes("Findings of the paper")
@@ -55,10 +63,11 @@ OUTCOMES = {
     "/forbidden": Route(403, b"<html><head><title>403 Forbidden</title></head><body>Forbidden</body></html>"),
     "/forbidden-without-a-page": Route(403),
     "/article-sent-with-403": Route(403, ARTICLE),
-    "/challenge": Route(respond=challenge),
+    "/challenge": challenge("Just a moment..."),
+    "/verified": challenge("Verifying your browser | Site"),
     "/robot-check": Route(body=b"<html><head><title>Robot or human?</title></head>"
                                b"<body>Activate and hold the button to confirm that you are human.</body></html>"),
-    "/verifying": html("Complete the check below to continue", title="Verifying your browser | Site"),
+    "/refuses-ordinary-browsers": for_browsers_with("Accept-Language", "en-US"),
     "/rate-limited": Route(429, b"<html><head><title>429 Too Many Requests</title></head>"
                                 b"<body>Too many requests</body></html>"),
     "/unavailable": Route(503, b"<html><head><title>503</title></head><body>Service Unavailable</body></html>"),
@@ -115,7 +124,9 @@ async def capture_all(urls: dict[str, str]) -> dict:
 
 @pytest.fixture(scope="module")
 def site_and_captures(chromium):
-    with LocalSite(ROUTES) as site:
+    with LocalSite(ROUTES) as site, pytest.MonkeyPatch.context() as patch:
+        for name, seconds in WAITS.items():
+            patch.setattr(page_info_retrieval, name, seconds)
         urls = {path: site.url(path) for path in ROUTES} | {"refused": unused_port_url()}
         return site, asyncio.run(capture_all(urls))
 
@@ -133,8 +144,9 @@ def test_capture_outcomes(captures):
         "/forbidden-without-a-page": {"ok": False, "blocked": True, "status": 403, "error": "blocked"},
         "/article-sent-with-403": {"ok": True, "blocked": False, "status": 403, "error": None},
         "/challenge": {"ok": True, "blocked": False, "status": 200, "error": None},  # passed while waited for
+        "/verified": {"ok": True, "blocked": False, "status": 200, "error": None},
         "/robot-check": {"ok": False, "blocked": True, "status": 200, "error": "blocked"},
-        "/verifying": {"ok": False, "blocked": True, "status": 200, "error": "blocked"},
+        "/refuses-ordinary-browsers": {"ok": True, "blocked": False, "status": 200, "error": None},
         "/rate-limited": {"ok": False, "blocked": False, "status": 429, "error": "HTTP 429"},
         "/unavailable": {"ok": False, "blocked": False, "status": 503, "error": "HTTP 503"},
         "/article-sent-with-503": {"ok": True, "blocked": False, "status": 503, "error": None},
@@ -206,7 +218,16 @@ def test_a_page_is_requested_once_by_a_browser_that_is_what_it_claims_to_be(site
     assert len(requests) == 2  # one for "/article" and one for "/moved", which redirects to it
     [version] = re.findall(r" Chrome/(\d+)\.[\d.]+ Safari/[\d.]+$", requests[0]["User-Agent"])
     assert f'"Chromium";v="{version}"' in requests[0]["sec-ch-ua"]
-    assert "headless" not in str(requests).lower()
+    assert "headless" not in str(site.requests).lower()
+
+
+def test_a_refused_page_is_requested_by_every_kind_of_browser(site_and_captures):
+    """Two that ask for English as an ordinary browser does, whatever the computer's language, and one that sets it
+    for the page, which "/refuses-ordinary-browsers" accepts."""
+    site, _ = site_and_captures
+    for path in ("/refuses-ordinary-browsers", "/forbidden-without-a-page"):
+        languages = [headers["Accept-Language"] for requested, headers in site.requests if requested == path]
+        assert languages == ["en-US,en;q=0.9", "en-US,en;q=0.9", "en-US"]
 
 
 def test_the_extension_reads_a_page_with_the_same_scripts():
@@ -226,6 +247,8 @@ def test_a_capture_reports_the_url_it_ended_at(captures):
     (429, "Too Many Requests", "Too many requests", False),  # rate limited: an ordinary failure
     (403, "Example", "x" * 10_000, False),  # long page: content, whatever its status
     (200, "Just a moment...", "Checking your browser", True),
+    (200, "Verifying your browser | OpenReview", "Complete the check below to continue", True),
+    (200, "Reddit - Prove your humanity", "Complete the challenge below and let us know you're a real person.", True),
     (200, "Access Denied", "You don't have permission to access this page.", True),
     (200, "Access denied errors in SQL Server", "x" * 10_000, False),  # long article
     (200, "News", "Please enable JavaScript\n  and cookies to continue", True),
@@ -265,51 +288,64 @@ class FakeBrowser:
         self.connected = False
 
 
-def fake_manager(capture_in, max_retries: int = 1, page_timeout: float = 30, close_seconds: float = 0.0):
-    """A manager whose browsers are fakes, launched anew after each disconnect, and whose page loads run ``capture_in``."""
-    manager = BatchBrowserManager(max_retries=max_retries, page_timeout=page_timeout)
-    manager.launched = []
+@pytest.fixture
+def launched(monkeypatch) -> list[FakeBrowser]:
+    """The browsers that were launched, which are fakes."""
+    browsers = []
 
-    async def start():
-        if manager.browser is None:
-            manager.browser = FakeBrowser(close_seconds)
-            manager.launched.append(manager.browser)
+    async def launch(self):
+        browsers.append(FakeBrowser(close_seconds=0.5))
+        return browsers[-1]
 
-    manager.start = start
+    monkeypatch.setattr(page_info_retrieval._SharedBrowser, "_launch", launch)
+    return browsers
+
+
+def capture_with(capture_in, page_timeout: float = 30) -> Capture:
+    """Capture a page in one attempt, in which ``capture_in`` replaces the page load."""
+    manager = BatchBrowserManager(max_retries=1, page_timeout=page_timeout)
     manager._capture_in = capture_in
-    return manager
+    return asyncio.run(manager.capture("https://example.com", LOGGER))
 
 
-def test_closing_the_context_does_not_count_against_the_page_timeout():
+def test_closing_the_context_does_not_count_against_the_page_timeout(launched):
     async def capture_in(context, url, logger):
         await asyncio.sleep(0.2)
         return Capture(screenshot=[png()], text="text", status=200)
 
-    manager = fake_manager(capture_in, page_timeout=0.5, close_seconds=0.5)
-    capture = asyncio.run(manager.capture("https://example.com", LOGGER))
-    assert capture.ok
-    assert [context.closed for context in manager.launched[0].contexts] == [True]
+    assert capture_with(capture_in, page_timeout=0.5).ok
+    assert [context.closed for context in launched[0].contexts] == [True]
 
 
-def test_an_attempt_the_browser_disconnected_during_is_repeated_once_without_counting():
-    loads = []
-
+def test_an_attempt_the_browser_disconnected_during_is_repeated_once_without_counting(launched):
     async def disconnect_once(context, url, logger):
-        loads.append(manager.browser)
-        if len(loads) == 1:
-            manager.browser.connected = False
+        if len(launched) == 1:
+            launched[0].connected = False
             raise RuntimeError("Target page, context or browser has been closed")
         return Capture(screenshot=[png()], text="text", status=200)
 
-    manager = fake_manager(disconnect_once, max_retries=1)
-    assert asyncio.run(manager.capture("https://example.com", LOGGER)).ok
-    assert loads == manager.launched and len(loads) == 2
+    assert capture_with(disconnect_once).ok
+    assert [len(browser.contexts) for browser in launched] == [1, 1]
+    launched.clear()
 
     async def always_disconnect(context, url, logger):
-        manager.browser.connected = False
+        launched[-1].connected = False
         raise RuntimeError("Target page, context or browser has been closed")
 
-    manager = fake_manager(always_disconnect, max_retries=1)
-    capture = asyncio.run(manager.capture("https://example.com", LOGGER))
-    assert capture.error == "RuntimeError: Target page, context or browser has been closed"
-    assert len(manager.launched) == 2
+    assert capture_with(always_disconnect).error == "RuntimeError: Target page, context or browser has been closed"
+    assert len(launched) == 2
+
+
+def test_a_page_refused_by_every_browser_is_a_refusal_and_other_failures_end_the_attempts(launched):
+    async def refused(context, url, logger):
+        return Capture(error="blocked: HTTP 403", blocked=True, status=403)
+
+    capture = capture_with(refused)
+    assert (capture.error, capture.blocked, len(launched)) == ("blocked: HTTP 403", True, 3)
+    launched.clear()
+
+    async def refused_once(context, url, logger):
+        return await refused(context, url, logger) if len(launched) == 1 else Capture(error="the page is blank")
+
+    capture = capture_with(refused_once)
+    assert (capture.error, capture.blocked, len(launched)) == ("the page is blank", False, 2)
