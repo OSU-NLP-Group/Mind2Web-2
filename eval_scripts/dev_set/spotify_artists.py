@@ -269,8 +269,13 @@ async def evaluate_answer(
         extraction_name="extracted_artists"
     )
     
+    # An artist who is listed again does not count again
+    distinct_artists = {}
+    for artist in extracted_artists.artists:
+        distinct_artists.setdefault((artist.name or "").strip().lower(), artist)
+
     # Pad artists list to ensure we have exactly 5 entries
-    artists_to_check = list(extracted_artists.artists[:5])
+    artists_to_check = list(distinct_artists.values())[:5]
     while len(artists_to_check) < 5:
         artists_to_check.append(ArtistInfo())  # Empty artist info
     

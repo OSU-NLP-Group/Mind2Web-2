@@ -9,6 +9,10 @@ lists one rubric node per line (see ``offline_eval.render_result``).  To check
 another script directory, pass ``--eval-scripts-dir``; add ``--golden-dir`` to
 compare against golden files kept outside the repository, and ``--update-golden``
 to (re)write them.
+
+A script may refuse to score an answer if a page that the script itself needs, such as
+a ranking, yields nothing, as it does under the policy ``empty``. Its error then says
+that the answer "cannot be scored", and the golden file has this error.
 """
 from __future__ import annotations
 
@@ -59,13 +63,16 @@ def test_eval_script_offline(eval_script: Path, policy: str, request):
                     f"{policy!r}; the script probably loops forever on this input")
     assert proc.returncode == 0, proc.stderr[-3000:]
     result = json.loads(proc.stdout)
-    assert result["ok"], result["error"] + "\n" + "\n".join(result["traceback"])
+    if not result["ok"] and "cannot be scored" in result["error"]:
+        observed = f"not scored: {result['error']}\n"
+    else:
+        assert result["ok"], result["error"] + "\n" + "\n".join(result["traceback"])
+        observed = render_result(result["final_score"], result["tree"])
 
     golden_dir = _golden_dir(config, eval_script)
     if golden_dir is None:
         return
     golden_file = golden_dir / f"{eval_script.stem}.{policy}.txt"
-    observed = render_result(result["final_score"], result["tree"])
     if config.getoption("--update-golden"):
         golden_file.parent.mkdir(parents=True, exist_ok=True)
         golden_file.write_text(observed, encoding="utf-8")

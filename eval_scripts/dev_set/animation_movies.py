@@ -297,7 +297,7 @@ async def verify_movie(
         critical=True
     )
     
-    plot_points_text = " ".join([f"({i+1}) {point}" for i, point in enumerate(movie_details.plot_points)])
+    plot_points_text = " ".join([f"({i+1}) {point}" for i, point in enumerate(movie_details.plot_points or [])])
     claim = f"The main plot points of the movie '{movie_title}' include: {plot_points_text}"
     
     await evaluator.verify(
@@ -424,7 +424,7 @@ async def evaluate_answer(
     
     # -------- 3. Extract details and verify movies ----------------------- #
     # Pad to ensure we have exactly 3 movies to verify
-    titles_to_verify = movie_titles.titles[:3]
+    titles_to_verify = list(dict.fromkeys(movie_titles.titles))[:3]
     while len(titles_to_verify) < 3:
         titles_to_verify.append(f"Missing Movie #{len(titles_to_verify) + 1}")
     

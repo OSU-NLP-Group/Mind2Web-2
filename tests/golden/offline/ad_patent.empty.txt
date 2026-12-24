@@ -5,6 +5,7 @@ root [parallel] 0 failed
     patent_0_constraints [parallel] 0 skipped
       patent_0_title_url_match [parallel, critical] 0 skipped
       patent_0_autonomous_driving [parallel, critical] 0 skipped
+      patent_0_us_patent [parallel, critical] 0 skipped
       patent_0_published_2025 [parallel, critical] 0 skipped
     patent_0_additional_info [parallel] 0 skipped
       patent_0_inventors_main [parallel] 0 failed
@@ -24,6 +25,7 @@ root [parallel] 0 failed
     patent_1_constraints [parallel] 0 skipped
       patent_1_title_url_match [parallel, critical] 0 skipped
       patent_1_autonomous_driving [parallel, critical] 0 skipped
+      patent_1_us_patent [parallel, critical] 0 skipped
       patent_1_published_2025 [parallel, critical] 0 skipped
     patent_1_additional_info [parallel] 0 skipped
       patent_1_inventors_main [parallel] 0 failed
@@ -43,6 +45,7 @@ root [parallel] 0 failed
     patent_2_constraints [parallel] 0 skipped
       patent_2_title_url_match [parallel, critical] 0 skipped
       patent_2_autonomous_driving [parallel, critical] 0 skipped
+      patent_2_us_patent [parallel, critical] 0 skipped
       patent_2_published_2025 [parallel, critical] 0 skipped
     patent_2_additional_info [parallel] 0 skipped
       patent_2_inventors_main [parallel] 0 failed

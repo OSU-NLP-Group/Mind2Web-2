@@ -151,8 +151,11 @@ async def evaluate_answer(
         extraction_name="template_urls"
     )
 
-    # Get the first 3 templates, pad with empty ones if needed
-    templates = list(template_urls_data.templates[:3])
+    # Get the first 3 templates, pad with empty ones if needed; one that is listed again does not count again
+    distinct = {}
+    for template in template_urls_data.templates:
+        distinct.setdefault((template.main_url or "").strip().rstrip("/"), template)
+    templates = list(distinct.values())[:3]
     while len(templates) < 3:
         templates.append(TemplateUrlGroup())
 

@@ -22,7 +22,7 @@ uv run pytest tests/test_eval_scripts_offline.py --update-golden
 Before you change the evaluator, the judge, or the rubric tree, record the trees of all scripts of the dataset, and compare them afterwards. Keep these files outside the repository, since they contain the names of test-set tasks:
 
 ```bash
-SCRIPTS=osunlp/Mind2Web-2/evaluation_scripts/2025_10_23
+SCRIPTS=osunlp/Mind2Web-2/evaluation_scripts/<release>
 uv run pytest tests/test_eval_scripts_offline.py --eval-scripts-dir $SCRIPTS --golden-dir <private_dir> --update-golden   # before
 uv run pytest tests/test_eval_scripts_offline.py --eval-scripts-dir $SCRIPTS --golden-dir <private_dir>                   # after
 ```
@@ -38,3 +38,15 @@ What an evaluation costs depends on the order of the parts of a prompt. Read [mi
 This repository has only the scripts of the public dev set. Do not add scripts, names, or contents of test-set tasks. Propose changes to the scripts as a pull request to the [Hugging Face dataset](https://huggingface.co/datasets/osunlp/Mind2Web-2).
 
 The scripts import the package under the names and paths that existed when they were released. The offline test above shows whether a change breaks one of them.
+
+`tests/test_dev_set_scoring.py` scores constructed answers with the dev-set scripts: a right one, which must get the full score, and some with typical mistakes, which must get less. Test a script in the same way when you write or change it. These are the mistakes that scripts have had most often:
+
+- A requirement of the task is not checked at all. Go through the text of the task, and find the check for each requirement.
+- `verify()` has no `sources`, although the claim is about the world. The judge then answers from its own knowledge, which may be wrong or outdated.
+- An item counts several times if the answer lists it several times.
+- Details are extracted also for an item that is missing. The judge may then return those of another item.
+- Names, URLs, or amounts are compared as strings, although they can be written in several ways.
+- The code names a year although the task says "last year" or "the latest". Compute it from the evaluation date, as `evaluation_now()` in the dev-set scripts does.
+- A field that is `None` or an empty string, or a list that is shorter or longer than asked for, makes the script fail.
+- The script needs a page itself, such as a ranking to compare with, and the answer loses points if this page cannot be loaded. Raise an error instead, which says that the answer cannot be scored. It then stays unscored.
+- Independent items are checked one after the other, which makes the evaluation slow. Check them at the same time with `asyncio.gather()`, and create the node of each item before its first `await`, so that the order of the nodes stays the same.

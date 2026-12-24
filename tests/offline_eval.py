@@ -50,6 +50,7 @@ import typing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import time_machine
@@ -265,9 +266,11 @@ def render_result(final_score: float, tree: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-async def run_script(script: Path, policy: str, answer: str, model: str = DEFAULT_JUDGE_MODEL) -> dict:
+async def run_script(script: Path, policy: str, answer: str, model: str = DEFAULT_JUDGE_MODEL, *,
+                     client: FakeLLMClient | None = None, maps_tool: type = FakeGoogleMapsTool) -> dict:
     """Run one eval script with fakes, at :data:`FROZEN_NOW`, and return its canonical result.
 
+    ``client`` is the judge, by default one that answers by ``policy``.
     Returns ``{"ok": True, "final_score", "tree", "llm_calls", "models_requested"}``
     on success and ``{"ok": False, "error", "traceback"}`` when the script raises.
     """
@@ -276,16 +279,15 @@ async def run_script(script: Path, policy: str, answer: str, model: str = DEFAUL
     from mind2web2.api_tools import tool_googlemap
     from mind2web2.utils.load_eval_script import load_eval_script
 
-    # Scripts import the tool at load time, from any of the modules that export it
-    for module in (tool_googlemap, api_tools, mind2web2):
-        module.GoogleMapsTool = FakeGoogleMapsTool
-
     logger = logging.getLogger(f"offline.{script.stem}.{policy}")
     logger.handlers = [logging.NullHandler()]
     logger.propagate = False
-    client = FakeLLMClient(policy)
+    client = client or FakeLLMClient(policy)
     try:
-        with time_machine.travel(FROZEN_NOW, tick=False):  # from loading: scripts may read the clock at import
+        with contextlib.ExitStack() as fakes:  # from loading: scripts may read the clock and import the tool then
+            fakes.enter_context(time_machine.travel(FROZEN_NOW, tick=False))
+            for module in (tool_googlemap, api_tools, mind2web2):  # the modules that export the tool
+                fakes.enter_context(mock.patch.object(module, "GoogleMapsTool", maps_tool))
             evaluate_answer = load_eval_script(str(script))
             result = await evaluate_answer(
                 client=client, answer=answer, agent_name="offline", answer_name="answer_1.md",

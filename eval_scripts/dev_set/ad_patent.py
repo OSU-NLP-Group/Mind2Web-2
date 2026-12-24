@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 from datetime import datetime
 from typing import Optional, List, Dict
 
@@ -29,7 +30,8 @@ TASK_DESCRIPTION = """
 Find three U.S. patents or patent applications in the field of autonomous driving that were published in the last year, regardless of whether they have been granted. For each, include the title, the inventors' names, the organization or assignee, the filing date, the publication date, and a link to the corresponding Google Patents page.
 """
 
-LAST_YEAR = evaluation_now(datetime.utcnow).year - 1
+TODAY = evaluation_now()
+LAST_YEAR = TODAY.year - 1  # "in the last year" may mean the last calendar year or the last twelve months; both are accepted
 
 # --------------------------------------------------------------------------- #
 # Data models for extracted info                                              #
@@ -196,20 +198,34 @@ async def verify_patent(
         additional_instruction="Check the patent content, abstract, or claims to verify it relates to autonomous driving technology."
     )
 
-    # 2.3 Published in the last year (Critical under constraints)
+    # 2.3 U.S. patent (Critical under constraints)
+    us_patent_node = evaluator.add_leaf(
+        id=f"patent_{patent_index}_us_patent",
+        desc="It is a U.S. patent or patent application",
+        parent=constraints_node,
+        critical=True
+    )
+
+    await evaluator.verify(
+        claim="This page shows a U.S. patent or a U.S. patent application (its publication number begins with 'US').",
+        node=us_patent_node,
+        sources=patent.google_patents_url
+    )
+
+    # 2.4 Published in the last year (Critical under constraints)
     published_last_year_node = evaluator.add_leaf(
         id=f"patent_{patent_index}_published_{LAST_YEAR}",
-        desc=f"Patent was published in {LAST_YEAR}",
+        desc=f"Patent was published in {LAST_YEAR} or since then",
         parent=constraints_node,
         critical=True
     )
     
-    claim = f"This patent was published in {LAST_YEAR}."
+    claim = f"This patent was published between January 1, {LAST_YEAR} and {TODAY:%B %d, %Y}."
     await evaluator.verify(
         claim=claim,
         node=published_last_year_node,
         sources=patent.google_patents_url,
-        additional_instruction=f"Check the publication date on the Google Patents page to verify it was published in {LAST_YEAR}."
+        additional_instruction="Check the publication date on the Google Patents page to verify that it lies in this period."
     )
 
     # 3. Additional Information Check (Non-Critical)
@@ -398,8 +414,15 @@ async def evaluate_answer(
     # Initialize a list to store complete patent information
     complete_patents = []
 
+    # A patent that is listed again does not count again
+    distinct_patents = {}
+    for basic_patent in basic_patent_info.patents:
+        url = (basic_patent.google_patents_url or "").strip()
+        number = re.search(r"/patent/([\w-]+)", url)
+        distinct_patents.setdefault(number.group(1).replace("-", "").upper() if number else url, basic_patent)
+
     # Extract additional details for each patent
-    for i, basic_patent in enumerate(basic_patent_info.patents[:3]):  # Limit to first 3 patents
+    for i, basic_patent in enumerate(list(distinct_patents.values())[:3]):  # Limit to first 3 patents
         if not basic_patent.title:
             logger.warning(f"Patent #{i + 1} missing title, skipping detailed extraction")
             # Add empty patent for padding
