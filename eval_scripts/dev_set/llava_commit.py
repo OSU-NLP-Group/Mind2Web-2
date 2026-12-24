@@ -73,7 +73,7 @@ def prompt_extract_authors_info() -> str:
     For each author, extract:
     - name: The author's name as mentioned in the answer
     - profile_url: Their GitHub profile page URL if provided
-    - real_name_from_profile: Their real name as stated to appear on their profile page
+    - real_name_from_profile: Their real name (not their username), also if the answer does not say that it is from the profile page
 
     Extract information exactly as it appears in the text.
     If any field is not mentioned for an author, set it to null.
@@ -242,8 +242,11 @@ async def verify_authors_info(
         critical=False  # Non-critical to allow partial scoring
     )
 
-    # Extract first 5 authors, pad with empty authors if needed
-    provided_authors = authors_info.authors[:5] if authors_info.authors else []
+    # Extract first 5 authors, pad with empty authors if needed; one who is listed again does not count again
+    distinct_authors = {}
+    for author in authors_info.authors or []:
+        distinct_authors.setdefault((author.profile_url or "").strip().rstrip("/").lower(), author)
+    provided_authors = list(distinct_authors.values())[:5]
 
     # Pad with empty AuthorInfo objects for missing authors
     while len(provided_authors) < 5:
@@ -274,9 +277,9 @@ async def verify_single_author(
 
     # Check if author information exists
     author_exists = evaluator.add_custom_node(
-        result=bool(author.name and author.name.strip() and author.profile_url),
+        result=bool(author.name and author.name.strip() and author.real_name_from_profile and author.profile_url),
         id=f"author_{author_number}_exists",
-        desc=f"Author {author_number} name and profile URL are provided",
+        desc=f"Author {author_number} real name and profile URL are provided",
         parent=author_node,
         critical=True
     )

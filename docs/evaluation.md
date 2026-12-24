@@ -68,9 +68,9 @@ Most of the input is repeated, because several claims are checked against one pa
 
 `mind2web2 evaluate <agent_name>` evaluates the tasks that have both answers and an eval script. `--task-list` evaluates the tasks of a list instead, and `--task <task_id>` a single task.
 
-The scripts are read from `eval_scripts/`, which has those of the public dev set, or from the folder given with `--eval-scripts-dir`. The scripts of the dataset are in folders named by their date, such as `evaluation_scripts/2025_10_23/`. The newest is used, unless `--eval-version` names another one.
+The scripts are read from `eval_scripts/`, which has those of the public dev set, or from the folder given with `--eval-scripts-dir`. The scripts of the dataset are in folders named by their date, such as `evaluation_scripts/2025_10_23/`. The newest is used, unless `--eval-version` names another one. A later release corrects the scripts of an earlier one. So name the release when you report scores, and compare only scores of the same release.
 
-Some rubrics depend on the current date, for example if a task asks for events in the next two months. So evaluate the answers soon after you have collected them, or set `MIND2WEB2_EVAL_DATE=YYYY-MM-DD` to the date on which your agent answered. The dev-set scripts of this repository take it as today's date. Those of the dataset's release `2025_10_23` do not read it.
+Some rubrics depend on the current date, for example if a task asks for events in the next two months. So evaluate the answers soon after you have collected them, or set `MIND2WEB2_EVAL_DATE=YYYY-MM-DD` to the date on which your agent answered. The scripts take it as today's date, except those of the dataset's release `2025_10_23`, which do not read it.
 
 `--max-answers`, `--max-llm-requests`, and `--max-pages` limit how much happens at once. Lower them if you reach the rate limits of your OpenAI account.
 

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from typing import Optional, List, Dict, Any
 
 from pydantic import BaseModel, Field
@@ -24,6 +25,7 @@ REQUIRED_WEBSITES_PER_MODEL = 3
 # --------------------------------------------------------------------------- #
 class Website(BaseModel):
     """Represents a website where a monitor can be purchased."""
+    name: Optional[str] = None
     url: Optional[str] = None
     price: Optional[str] = None
 
@@ -69,8 +71,9 @@ def prompt_extract_websites_for_monitor(model_name: str) -> str:
     Extract all websites where the monitor model '{model_name}' can be purchased, according to the answer.
     
     For each website:
-    1. Extract the URL of the purchasing page
-    2. Extract the price mentioned for this specific monitor model
+    1. Extract the name of the website or store (for example, "Amazon")
+    2. Extract the URL of the purchasing page
+    3. Extract the price mentioned for this specific monitor model
     
     Format requirements:
     - Extract all websites mentioned for this specific monitor model
@@ -223,6 +226,15 @@ async def verify_single_monitor(
         critical=True
     )
     
+    # Several pages of one website count as one website. Links that redirect to different stores can be on one website,
+    # so the first word of the store's name is compared, too.
+    distinct = {}
+    for website in monitor.websites:
+        host = re.split(r"[/?#]", re.sub(r"^\w+://", "", website.url or ""))[0].lower().removeprefix("www.")
+        name = re.findall(r"\w+", (website.name or "").lower())[:1]
+        distinct.setdefault((host, *name), website)
+    monitor.websites = list(distinct.values())
+
     # Verify each of the required websites (3)
     while len(monitor.websites) < REQUIRED_WEBSITES_PER_MODEL:
         monitor.websites.append(Website())
@@ -281,9 +293,12 @@ async def evaluate_answer(
     # Create a container for the fully extracted monitors with websites
     fully_extracted_monitors = ExtractedMonitors(monitors=[])
     
-    # For each monitor, extract its websites
+    # For each monitor, extract its websites; a model that is listed again does not count again
+    seen_models = set()
     for monitor_name_obj in parsed_monitor_names.monitors:
-        if monitor_name_obj.model_name:
+        model_key = (monitor_name_obj.model_name or "").strip().lower()
+        if model_key and model_key not in seen_models:
+            seen_models.add(model_key)
             # Extract websites for this specific monitor
             websites = await evaluator.extract(
                 prompt=prompt_extract_websites_for_monitor(monitor_name_obj.model_name),
