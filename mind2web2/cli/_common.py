@@ -22,6 +22,14 @@ def positive_int(text: str) -> int:
     return value
 
 
+def port(text: str) -> int:
+    """``argparse`` type for a TCP port to listen on."""
+    value = positive_int(text)
+    if value > 65535:
+        raise argparse.ArgumentTypeError(f"must be at most 65535, got {value}")
+    return value
+
+
 def positive_seconds(text: str) -> float:
     """``argparse`` type for a duration: a finite number of seconds greater than 0."""
     try:

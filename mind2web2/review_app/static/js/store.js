@@ -35,24 +35,54 @@ export function set(change) {
 
 let events;
 
-export function connect(agent) {
+/** Show the pages of an agent; without a name, those of the one that the command was started for. */
+export async function connect(agent) {
+  if (!agent) agent = (await (await fetch("/api/agents")).json()).start;
+  undoable.length = 0;
+  set({ agent, tasks: null, jobs: new Map(), selected: new Set(), settled: new Set(), fresh: new Set(), drawn: new Set(), notices: [] });
+  listen();
+}
+
+/** Hear what changes, but only while this page can be seen: all pages of the app in a browser share six connections,
+    of which each one that listens takes one. */
+function listen() {
   events?.close();
-  set({ agent, tasks: null, jobs: new Map(), selected: new Set(), settled: new Set(), fresh: new Set(), notices: [] });
-  events = new EventSource(`/api/events?agent=${encodeURIComponent(agent)}`);
+  if (document.hidden || !state.agent) return;
+  events = new EventSource(`/api/events?agent=${encodeURIComponent(state.agent)}`);
   events.onopen = () => set({ connected: true });
-  events.onerror = () => set({ connected: false });
+  events.onerror = () => (events.readyState === EventSource.CLOSED ? tryAgain(events) : set({ connected: false }));
   const on = (name, take) => events.addEventListener(name, (event) => take(JSON.parse(event.data)));
   on("agent", ({ agents, judge }) => set({ agents, judge }));
   on("jobs", takeJobs);
   on("tasks", takeTasks);
 }
+document.addEventListener("visibilitychange", listen);
 
-const ACTIVE = ["queued", "loading", "waiting"];
+/** Go on once the server answers, after the browser has given up on it; it may have been started for other agents. */
+async function tryAgain(closed) {
+  const response = await fetch("/api/agents").catch(() => null);
+  const known = response?.ok ? (await response.json()).agents : null;
+  if (closed !== events) return; // the person has gone on to another agent
+  if (!known) {
+    set({ connected: false });
+    setTimeout(tryAgain, 2000, closed);
+  } else if (known.includes(state.agent)) {
+    listen();
+  } else {
+    const { agent } = state;
+    await connect();
+    show({ filter: "", open: false, current: null });
+    notify(`There is no agent “${agent}”`, { problem: true });
+  }
+}
 
-function takeJobs(jobs) {
-  const wasActive = [...state.jobs.values()].some((job) => ACTIVE.includes(job.state));
-  set({ jobs: new Map(jobs.map((job) => [job.id, job])) });
-  if (!wasActive || jobs.some((job) => ACTIVE.includes(job.state))) return;
+const isActive = (job) => ["queued", "loading", "waiting"].includes(job.state);
+
+function takeJobs(told) {
+  const wasActive = [...state.jobs.values()].some(isActive);
+  set({ jobs: new Map(told.map((job) => [job.id, job])) }); // the last one of each page
+  const jobs = [...state.jobs.values()];
+  if (!wasActive || !jobs.length || jobs.some(isActive)) return;
   const of = (state) => jobs.filter((job) => job.state === state).length;
   const parts = [`Captured ${of("stored")} of ${jobs.length} page${jobs.length === 1 ? "" : "s"}`];
   if (of("failed")) parts.push(`${of("failed")} could not be captured`);
@@ -87,7 +117,7 @@ export const taskOf = (page) => state.tasks.find((task) => task.id === page.task
 
 export const underWay = (id) => {
   const job = state.jobs.get(id);
-  return job && ACTIVE.includes(job.state) ? job : null;
+  return job && isActive(job) ? job : null;
 };
 
 /** The pages listed in the sheet, by task. */
@@ -161,10 +191,15 @@ let noticeCount = 0;
 export function notify(text, { undo, problem = false } = {}) {
   const notice = { id: ++noticeCount, text, undo, problem };
   set({ notices: [...state.notices.slice(-2), notice] });
-  setTimeout(() => dismiss(notice.id), problem ? 15000 : 7000);
+  setTimeout(dismiss, problem ? 15000 : 7000, notice);
 }
 
-export const dismiss = (id) => set({ notices: state.notices.filter((notice) => notice.id !== id) });
+/** Remove a notice.  It keeps its place for a moment, so that a second click does not reach what comes there. */
+export function dismiss(notice) {
+  notice.leaving = true;
+  set({});
+  setTimeout(() => set({ notices: state.notices.filter((other) => other !== notice) }), 500);
+}
 
 /** Do something that may fail, and say so if it does. */
 export async function attempt(action) {
@@ -186,32 +221,46 @@ export function decodeURI_(text) {
   }
 }
 
-const undoable = [];
+const undoable = []; // what takes back each decision, the last one last
+let sent = Promise.resolve(); // the last decision that was sent: the next one waits for it, so that they arrive in order
+
+const send = (decision, agent, ids) => (sent = sent.catch(() => {}).then(() => post(decision, { agent, ids })));
 
 /** Accept or flag pages, or take that back ("clear"). */
-export const decide = (decision, pages) => attempt(async () => {
+export function decide(decision, pages) {
   if (!pages.length) return;
+  const { agent } = state;
   const before = { accept: [], flag: [], clear: [] };
   for (const page of pages) before[{ accepted: "accept", flagged: "flag" }[page.status] ?? "clear"].push(page.id);
   for (const page of pages) state.drawn.add(page.id);
-  await post(decision, { ids: pages.map((page) => page.id) });
-  const name = pages.length === 1 ? nameOf(pages[0]) : `${pages.length} pages`;
-  const undo = () => attempt(async () => {
+  const forget = () => {
     undoable.splice(undoable.indexOf(undo), 1);
-    for (const [was, ids] of Object.entries(before)) if (ids.length) await post(was, { ids });
-    set({ notices: state.notices.filter((notice) => notice.undo !== undo) });
-  });
+    state.notices.filter((notice) => notice.undo === undo).forEach(dismiss);
+  };
+  const undo = () => {
+    forget();
+    attempt(() => Promise.all(Object.entries(before).filter(([, ids]) => ids.length).map(([was, ids]) => send(was, agent, ids))));
+    return pages;
+  };
   undoable.push(undo);
-  notify(`${DONE[decision]} ${name}`, { undo });
-});
+  notify(`${DONE[decision]} ${pages.length === 1 ? nameOf(pages[0]) : `${pages.length} pages`}`, { undo });
+  attempt(() => send(decision, agent, pages.map((page) => page.id)).catch((error) => {
+    if (undoable.includes(undo)) forget();
+    throw error;
+  }));
+}
 
-export const undoLast = () => undoable.at(-1)?.();
+export const isLast = (undo) => undoable.at(-1) === undo;
+
+/** Take back the last decision; returns the pages that it was about. */
+export const undoLast = () => undoable.at(-1)?.() ?? [];
 
 export const capture = (pages) => attempt(async () => {
   const ids = pages.filter((page) => !underWay(page.id)).map((page) => page.id);
   if (ids.length) await post("capture", { ids });
 });
 export const captureNow = (page) => attempt(() => post("capture/now", { ids: [page.id] }));
+export const openAgain = (page) => attempt(() => post("capture/again", { ids: [page.id] }));
 export const showInChrome = (page) => attempt(() => post("capture/show", { ids: [page.id] }));
 export const skip = (page) => attempt(() => post("capture/skip", { ids: [page.id] }));
 export const stopCaptures = () => attempt(() => post("capture/skip", { ids: [] }));

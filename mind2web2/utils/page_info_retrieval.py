@@ -15,7 +15,7 @@ import sys
 import time
 from dataclasses import dataclass
 from logging import Logger
-from typing import Any, Coroutine, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, NamedTuple, Optional, Tuple
 
 import html2text
 from PIL import Image
@@ -83,6 +83,8 @@ _SCROLL_TO = """(top) => {
     return {inView: scrolling.clientHeight, total, window: innerHeight + total - scrolling.clientHeight};
 }"""
 _HAS_TEXT = "() => (document.body?.innerText || '').length > 200"
+_ASKS_FOR_PASSWORD = """() => [...document.querySelectorAll('input[type=password], input[autocomplete~=one-time-code]')]
+    .some((field) => field.checkVisibility())"""
 _IMAGES_LOADED = """(maxHeight) => [...document.images].every((image) =>
     image.complete || !image.getClientRects().length || image.getBoundingClientRect().top > maxHeight)"""
 # The page's HTML, including the shadow roots of its elements, which outerHTML leaves out
@@ -353,31 +355,55 @@ class BatchBrowserManager:
         return await tab.page_or_file(capture_page())
 
 
+class Document(NamedTuple):
+    """A document that a tab received."""
+
+    id: str
+    path: Tuple[str, ...] = ()
+    """The URLs that led to it: the one that was requested, and each one that the site redirected to."""
+    status: Optional[int] = None
+    """The HTTP status that it came with."""
+
+
 class Tab:
     """A page in a browser, opened to capture what one URL shows.
 
-    ``status`` is the HTTP status of the document that it shows: that of the last
-    one received, so the one after redirects and passed bot checks.
-
     A file, which the browser would show in its PDF viewer or download, is read
-    here instead, whenever the site sends one.  The page is closed once a PDF has
-    been read; after any other file, it stays as it is, as after a download that
-    it started.
+    here instead, if ``wants_file`` says so for the URLs that led to it; by
+    default, every one is.  The page is closed once a PDF has been read; after any
+    other file, it stays as it is, as after a download that it started.
     """
 
     def __init__(self, page: Page, cdp: CDPSession):
         self.page = page
-        self.status: Optional[int] = None
+        self.close: Callable[[], Awaitable[None]] = page.close
+        self.wants_file: Callable[[Tuple[str, ...]], bool] = lambda path: True
+        self.file: Optional[asyncio.Task[Capture]] = None
+        """Reads the file that the site has sent, if there is one."""
         self._cdp = cdp
-        self._file: Optional[asyncio.Task[Capture]] = None
+        self._received: Dict[str, Document] = {}
+        self._status: Optional[int] = None  # of the last document received
 
     async def target(self) -> str:
         """The browser's ID of the page."""
         return (await self._cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
 
+    async def document(self) -> Document:
+        """The document that the page shows, so the last one after redirects and passed bot checks."""
+        document_id = (await self._cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["loaderId"]
+        return self._received.get(document_id, Document(document_id))
+
     async def shown(self) -> Tuple[str, str]:
         """The title of the page, and the text that it shows now."""
         return await self.page.title(), await self.page.evaluate("() => document.body?.innerText || ''")
+
+    async def asks_for_password(self) -> bool:
+        """Whether the page shows a field for a password, or for a code that the site has sent."""
+        return await self.page.evaluate(_ASKS_FOR_PASSWORD)
+
+    async def shows_pdf(self) -> bool:
+        """Whether the page is the browser's PDF viewer."""
+        return await self.page.evaluate("() => document.contentType") == "application/pdf"
 
     async def page_or_file(self, page: Coroutine[Any, Any, Capture]) -> Capture:
         """What ``page``, the steps to capture the page, returns, or the file if the site sends one meanwhile."""
@@ -385,11 +411,11 @@ class Tab:
         try:
             capture = await page
         except PlaywrightError:
-            if self._file is None:
+            if self.file is None:
                 raise
-        if self._file is None:
+        if self.file is None:
             return capture
-        file = await self._file
+        file = await self.file
         return file if file.ok or capture is None or not capture.ok else capture
 
     async def load(self, url: str, logger: Logger, navigation_timeout: float) -> Optional[Capture]:
@@ -402,8 +428,8 @@ class Tab:
         except PlaywrightError as e:
             error = re.sub(r"^Page\.goto: | at \S+$", "", str(e).splitlines()[0])
         if page.url in ("", "about:blank") or page.url.startswith("chrome-error://"):
-            if self.status is not None and self.status >= 400:  # without a page, so that the browser shows its own
-                return _error_page(self.status)
+            if self._status is not None and self._status >= 400:  # without a page, so that the browser shows its own
+                return _error_page(self._status)
             return Capture(error=f"navigation failed: {error or 'the browser showed an error page'}")
         if error is not None:
             logger.info(f"Navigation error ({error}); capturing what has loaded: {url}")
@@ -432,7 +458,7 @@ class Tab:
         screenshot = await _take_screenshot(cdp)
         text = await asyncio.to_thread(html_to_markdown, await page.evaluate(_PAGE_HTML))  # slow on large pages
 
-        status = self.status
+        status = (await self.document()).status
         if not judge:
             return Capture(screenshot=screenshot, text=text, status=status, final_url=final_url)
         block = detect_block(status, await page.title(), text)
@@ -451,15 +477,19 @@ class Tab:
         async def paused(event: dict) -> None:
             status = event.get("responseStatusCode")
             if event["frameId"] == frame and status is not None:
+                url = event["request"]["url"]
+                document_id = event.get("networkId", "")  # the same for all requests of a chain of redirects
+                led_here = self._received.get(document_id, Document(document_id)).path
+                document = self._received[document_id] = Document(document_id, (*led_here, url), status)
                 headers = {header["name"].lower(): header["value"].lower()
                            for header in event.get("responseHeaders", ())}
                 kind = headers.get("content-type", "")
-                if not 300 <= status < 400 and ("pdf" in kind or "octet-stream" in kind
-                                                or headers.get("content-disposition", "").startswith("attachment")):
-                    self._file = asyncio.ensure_future(self._capture_file(event["requestId"], event["request"]["url"],
-                                                                          status))
+                is_file = ("pdf" in kind or "octet-stream" in kind
+                           or headers.get("content-disposition", "").startswith("attachment"))
+                if is_file and not 300 <= status < 400 and self.wants_file(document.path):
+                    self.file = asyncio.ensure_future(self._capture_file(event["requestId"], url, status))
                     return
-                self.status = status
+                self._status = status
             try:
                 await self._cdp.send("Fetch.continueRequest", {"requestId": event["requestId"]})
             except PlaywrightError:  # the page has gone on to another document, or is closed
@@ -473,7 +503,7 @@ class Tab:
         capture.status = status
         try:
             if capture.ok:
-                await self.page.close()  # ends the navigation, which would wait for the document
+                await self.close()  # which ends the navigation, as that would wait for the document
             else:
                 await self._cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
         except PlaywrightError:

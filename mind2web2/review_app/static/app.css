@@ -336,6 +336,7 @@ mark { padding: 1px 2px; background: var(--agent); color: inherit; box-decoratio
 .notice { display: flex; align-items: center; gap: 12px; padding: 7px 8px 7px 16px; border-radius: 4px; background: light-dark(#14171a, #eceeee); color: light-dark(#f1f2f2, #14171a); font-size: 14px; box-shadow: 0 0 0 1px #fff3, 0 6px 24px #0004; animation: rise 0.16s ease-out; }
 .notice span { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .notice.problem { background: light-dark(#a82c0c, #ff8d70); color: light-dark(#fff, #14171a); }
+.notice.leaving { opacity: 0; transition: opacity 0.15s; }
 .notice button { border-color: currentColor; background: none; color: inherit; }
 .notice button:hover { background: color-mix(in srgb, currentColor 16%, transparent); }
 .notice .close { width: 28px; min-height: 28px; padding: 0; border: 0; font-size: 18px; }

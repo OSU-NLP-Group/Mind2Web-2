@@ -1,9 +1,9 @@
 // An open page: what was captured of it, beside what the answers cite it for.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
-import { Decisions, Key, LABELS, MarkOn, address, count, reasonOf, webUrl, when } from "./parts.js";
-import { answersOf, captureNow, closePage, fileUrl, openPage, pageOf, set, showInChrome, skip, state, storeFiles, taskOf, underWay }
-  from "./store.js";
+import { Decisions, Key, LABELS, MarkOn, address, count, hasFiles, hasLeft, reasonOf, webUrl, when } from "./parts.js";
+import { answersOf, captureNow, closePage, fileUrl, openAgain, openPage, pageOf, set, showInChrome, skip, state, storeFiles, taskOf,
+  underWay } from "./store.js";
 
 const loaded = new Map(); // JSON files of pages, which never change, by their address
 
@@ -43,7 +43,7 @@ function Passages({ page, answers }) {
       <div class="passage">
         ${above.map((text) => html`<p class="above">${text}</p>`)}
         <${Line} line=${answers.answers[run].find(({ number }) => number === line)} page=${page} />
-        <button class="plain" onClick=${() => set({ reading: { run, line } })}>Read on from line ${line}</button>
+        <button class="plain" onClick=${() => set({ reading: { run, line, from: page.id } })}>Read on from line ${line}</button>
       </div>`;
   });
 }
@@ -60,7 +60,7 @@ function WholeAnswer({ page, lines, line }) {
 function Citations({ page }) {
   const task = taskOf(page);
   const answers = answersOf(task);
-  const run = state.reading?.run;
+  const { run, line, from } = state.reading ?? {};
   const reads = task.runs.includes(run);
   return html`
     <aside class="citations" aria-label="Answers">
@@ -70,7 +70,7 @@ function Citations({ page }) {
           onClick=${() => set({ reading: { run: each } })}>Answer ${each}</button>`)}
       </div>
       <div class="reading" tabindex="0">
-        ${!answers ? null : reads ? html`<${WholeAnswer} page=${page} lines=${answers.answers[run]} line=${state.reading.line} />`
+        ${!answers ? null : reads ? html`<${WholeAnswer} page=${page} lines=${answers.answers[run]} line=${from === page.id && line} />`
           : html`<${Passages} page=${page} answers=${answers} />`}
       </div>
     </aside>`;
@@ -126,8 +126,12 @@ function Unexposed({ page }) {
     return html`
       <div class="print unexposed waiting">
         <h2>Waits for you in Chrome</h2>
-        <p>${reasonOf(job)}. Pass the site’s check there, or log in. The page is captured as soon as it shows its content.</p>
-        <p>If it already does and nothing happens, press “Capture now”. If you cannot get to the content, skip the page.</p>
+        ${job.elsewhere ? html`
+          <p>Chrome shows another page now, as often after a login. If the site asks for nothing more, press “Open the page again”. The page is then captured by itself.</p>
+          <p>If Chrome shows the content of this page, but at another address, press “Capture now”.</p>`
+          : html`
+          <p>${reasonOf(job)}. Pass the site’s check there, or log in. The page is captured as soon as it shows its content.</p>
+          <p>If it already does and nothing happens, press “Capture now”. If you cannot get to the content, skip the page.</p>`}
       </div>`;
   }
   if (job) return html`<div class=${`print unexposed ${job.state}`}><h2>${job.state === "loading" ? "Loading in Chrome" : "In line for Chrome"}</h2></div>`;
@@ -138,8 +142,9 @@ function Unexposed({ page }) {
       <h2>${accepted ? "Kept without a capture" : LABELS[page.status]}</h2>
       ${!accepted && page.status !== "pending" && html`
         <p>${reasonOf(page)}. ${page.attempts > 1 ? `Tried ${page.attempts} times, the last time on` : "Tried on"} ${when(page.time)}.</p>`}
-      <p>${page.status === "pending" ? "The evaluation tries to capture this page when a check needs it. Capture it now to see whether that works."
-        : "The judge cannot see this page. Until it is captured, the checks that need it fail, whether the answer is right or not."}</p>
+      <p>${page.type === "failed" ? "The judge cannot see this page. Until it is captured, the checks that need it fail, whether the answer is right or not."
+        : accepted ? "Nobody has tried to capture this page. The evaluation still does so when a check needs it."
+          : "The evaluation tries to capture this page when a check needs it. Capture it now to see whether that works."}</p>
       <p>You can also open the page in any browser, save it as PDF or MHTML, and drop the file here. A picture of it does as well.</p>
       <${StoreFile} page=${page} />
     </div>`;
@@ -178,7 +183,7 @@ function Standing({ page }) {
   const job = underWay(page.id);
   if (job?.state === "waiting") {
     return html`<p class="standing you">${job.by_hand ? "Chrome shows this page. Make it look as it should, and then press “Capture now”."
-      : "Chrome shows this page, and the site asks for a person."}</p>`;
+      : job.elsewhere ? "Chrome shows another page now, as often after a login." : "Chrome shows this page, and the site asks for a person."}</p>`;
   }
   if (job) return html`<p class="standing">${job.state === "loading" ? "Chrome is loading this page." : "This page is in line for Chrome."}</p>`;
   const elsewhere = page.final_url && html` The site led to <a href=${page.final_url} target="_blank" rel="noreferrer">${page.final_url}</a>.`;
@@ -218,15 +223,19 @@ export function Loupe({ order }) {
   if (!page) return html`<main class="loupe"><p class="note">This page is not listed any more. <button onClick=${closePage}>Back to the pages</button></p></main>`;
   const [site, path] = address(page);
   const job = underWay(page.id);
+  const drag = (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    setDropping(true);
+  };
   const drop = (event) => {
     event.preventDefault();
     setDropping(false);
     if (event.dataTransfer.files.length) storeFiles(page, event.dataTransfer.files);
   };
-  const hasFiles = (event) => event.dataTransfer.types.includes("Files");
   return html`
-    <main class=${`loupe ${dropping ? "dropping" : ""}`} onDrop=${drop} onDragLeave=${({ relatedTarget }) => relatedTarget || setDropping(false)}
-      onDragOver=${(event) => { if (hasFiles(event)) { event.preventDefault(); setDropping(true); } }}>
+    <main class="loupe" onDragEnter=${drag} onDragOver=${drag} onDrop=${drop}
+      onDragLeave=${(event) => hasLeft(event) && setDropping(false)}>
       <header class="head">
         <button class="back" onClick=${closePage} aria-label="Back to all pages"><svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" /></svg><${Key}>Esc<//></button>
         <div class="about">
@@ -238,7 +247,8 @@ export function Loupe({ order }) {
               <button onClick=${() => skip(page)}>Skip</button>
               ${job.state === "waiting" && html`
                 <button onClick=${() => showInChrome(page)}>Show in Chrome</button>
-                <button class="primary" onClick=${() => captureNow(page)}>Capture now <${Key}>⏎<//></button>`}`
+                <button class=${job.elsewhere ? "" : "primary"} onClick=${() => captureNow(page)}>Capture now <${Key}>C<//></button>
+                ${job.elsewhere && html`<button class="primary" onClick=${() => openAgain(page)}>Open the page again</button>`}`}`
             : html`${page.file && html`<${StoreFile} page=${page} />`}<${Decisions} pages=${[page]} />`}
         </div>
       </header>

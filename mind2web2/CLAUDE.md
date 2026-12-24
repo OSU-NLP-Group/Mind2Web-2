@@ -46,7 +46,8 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 
 ### capture_window.py, capture_files.py — Captures with the Help of a Person
 - `CaptureWindow`: opens pages in tabs of a visible browser with a profile of its own. A page that shows its content is captured at once, with the crawler's `Tab`; one that asks for a person waits for them. Pages of one site wait for its first one, so that a check has to be passed only once.
-- `read_files()`: the capture that a PDF, a saved page, or pictures hold.
+- What a waiting tab shows is captured unasked only if nothing seems wrong with it and the page's own URL led to it. After a login, sites often go on to their start page or ask for a second step, and nothing of that may be stored for the cited page.
+- `read_files()`: the capture that a PDF, a saved page, or pictures hold. A saved page comes from a website and is opened on the person's computer, so it is always rendered as MHTML, in which Chrome runs no script and loads nothing from outside the file.
 
 ### review_app/ — The App of `mind2web2 review`
 See `review_app/CLAUDE.md`.

@@ -1,9 +1,9 @@
 // The app: its header, its dialogs, and the keyboard.
 
 import { html, render, useEffect, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
-import { Decisions, Dialog, Key, Notices, Pencil, count, webUrl } from "./parts.js";
+import { Decisions, Dialog, Key, Notices, Pencil, count, hasFiles, webUrl } from "./parts.js";
 import { Loupe } from "./loupe.js";
-import { Sheet, move } from "./sheet.js";
+import { Sheet, goTo, move } from "./sheet.js";
 import { addPage, allPages, capture, captureNow, closePage, connect, decide, followAddress, listed, openPage, pageOf, set, show,
   showInChrome, state, stopCaptures, subscribe, underWay, undoLast } from "./store.js";
 
@@ -31,7 +31,7 @@ function Size() {
   return html`
     <label class="size" title="Size of the pictures"><i class="small"></i>
       <input type="range" min="110" max="360" step="10" value=${size} aria-label="Size of the pictures"
-        onInput=${({ target }) => setSize(Number(target.value))} />
+        onInput=${({ target }) => setSize(Number(target.value))} onPointerUp=${({ target }) => target.blur()} />
       <i class="large"></i></label>`;
 }
 
@@ -97,8 +97,9 @@ function Situation() {
 // ---------------------------------------------------------------- the dialogs
 
 const SHORTCUTS = [
-  ["Arrow keys", "Go to another page"], ["Enter or Space", "Open the page, or capture what Chrome shows of it now"], ["Esc", "Back to all pages"],
-  ["A", "Keep the page as it is"], ["X", "Flag the page as wrong"], ["C", "Capture the page in Chrome"], ["Z", "Undo the last decision"],
+  ["Arrow keys", "Go to another page"], ["Enter or Space", "Open the page"], ["Esc", "Back to all pages"],
+  ["A", "Keep the page as it is"], ["X", "Flag the page as wrong"], ["Z", "Undo the last decision"],
+  ["C", "Capture the page in Chrome; if it is open and waits for you there, capture what Chrome shows now"],
   ["T", "Switch between the picture and the text"], ["O", "Open the page in this browser"],
   ["Shift with arrow keys", "Select several pages"], ["/", "Find a page or a task"], ["?", "Show these shortcuts"],
 ];
@@ -145,9 +146,18 @@ function search() {
   });
 }
 
+/** Take back the last decision, and go to the page that it was about. */
+function undo() {
+  const [page, ...others] = undoLast();
+  if (page && !others.length) (state.open ? openPage : goTo)(page.id);
+}
+
+const REPEATED = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "j", "k"]; // what a key does again while it is held
+
 function pressed(event, sections) {
   const typing = event.target.closest?.("input:not([type=range]), select, textarea");
   if (state.dialog || event.altKey) return false;
+  if (event.target.type === "range" && /^(Arrow|Home|End|Page)/.test(event.key)) return false; // which move the slider
   if (typing) {
     if (event.key !== "Escape" && !(event.key === "Enter" && typing.type === "search")) return false;
     typing.blur();
@@ -156,7 +166,8 @@ function pressed(event, sections) {
   }
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
   if (event.metaKey || event.ctrlKey) {
-    if (key === "z") undoLast();
+    if (event.repeat) return ["a", "z"].includes(key);
+    if (key === "z") undo();
     else if (key === "a" && !state.open) set({ selected: new Set(sections.flatMap(({ pages }) => pages.map((page) => page.id))) });
     else return false;
     return true;
@@ -178,8 +189,12 @@ function pressed(event, sections) {
   const actions = {
     a: () => settle("accept", (each) => each.attention || each.status === "flagged"),
     x: () => settle("flag", (each) => each.file && each.status !== "flagged"),
-    c: () => { capture(chosen); set({ selected: new Set() }); },
-    z: undoLast,
+    c: () => {
+      if (state.open && page && underWay(page.id)?.state === "waiting") captureNow(page);
+      else capture(chosen);
+      set({ selected: new Set() });
+    },
+    z: undo,
     o: () => page && webUrl(page) && window.open(webUrl(page), "_blank", "noreferrer"),
     t: () => state.open && set({ asText: !state.asText }),
     "/": search,
@@ -187,7 +202,6 @@ function pressed(event, sections) {
     Escape: () => (state.open ? closePage() : set({ selected: new Set() })),
     ...(state.open ? {
       ArrowLeft: () => step(-1), ArrowRight: () => step(1), k: () => step(-1), j: () => step(1),
-      Enter: () => page && underWay(page.id)?.state === "waiting" && captureNow(page),
     } : {
       ArrowLeft: () => move(sections, -1, 0, event.shiftKey), ArrowRight: () => move(sections, 1, 0, event.shiftKey),
       ArrowUp: () => move(sections, 0, -1, event.shiftKey), ArrowDown: () => move(sections, 0, 1, event.shiftKey),
@@ -197,7 +211,7 @@ function pressed(event, sections) {
   };
   if (!Object.hasOwn(actions, key)) return false;
   if (["Enter", " "].includes(key) && event.target.closest?.("button, a:not(.tile), summary")) return false; // presses it
-  actions[key]();
+  if (!event.repeat || REPEATED.includes(key)) actions[key]();
   return true;
 }
 
@@ -231,11 +245,15 @@ function App() {
 }
 
 addEventListener("popstate", followAddress);
+for (const name of ["dragenter", "dragover", "drop"]) { // where no part of the app takes a file, the browser must not open it instead
+  addEventListener(name, (event) => {
+    if (event.defaultPrevented || !hasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "none";
+  });
+}
 render(html`<${App} />`, document.body);
 if (!followAddress()) {
-  const { start } = await (await fetch("/api/agents")).json();
-  if (start) {
-    connect(start);
-    show({});
-  }
+  await connect();
+  show({});
 }

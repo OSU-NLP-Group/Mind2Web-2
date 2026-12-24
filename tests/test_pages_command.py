@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from functools import partial
 
 import pytest
@@ -121,12 +124,17 @@ def test_capture_tries_the_pages_that_need_attention_again(command, data, ids, c
     assert command("capture") == (0, "No page needs attention.\n") and data("capture") == []
 
 
-def test_capture_in_a_window_reports_what_waited_for_a_person(command, data, tmp_path, monkeypatch, chromium):
+@pytest.fixture
+def window(tmp_path, monkeypatch, chromium):
+    """Lets ``capture --window`` use a window that nobody sees."""
     monkeypatch.setenv(capture_window.PROFILE_VARIABLE, str(tmp_path / "profile"))
     monkeypatch.setattr(pages_command, "CaptureWindow",
                         partial(CaptureWindow, headless=True, channels=("chromium",)))
     for name in ("TEXT_SECONDS", "IMAGE_SECONDS"):  # what the local pages show, they show at once
         monkeypatch.setattr(page_info_retrieval, name, 0.5)
+
+
+def test_capture_in_a_window_reports_what_waited_for_a_person(command, data, tmp_path, window):
     with LocalSite({"/open": Route(body=b"<h1>The content</h1>"),
                     "/closed": Route(403, b"<title>Are you a robot?</title>Verify that you are a person")}) as site:
         (tmp_path / "answers" / "agent" / "task" / "answer_1.md").write_text(f"{site.url('/open')} {site.url('/closed')}")
@@ -134,8 +142,21 @@ def test_capture_in_a_window_reports_what_waited_for_a_person(command, data, tmp
         status, text = command("capture", opened, closed, "--window", "--wait", "1")
         assert status == 1
         assert f"stored    {opened}  " in text and f"waiting   {closed}  " in text and f"failed    {closed}  " in text
-        assert "1 of 2 pages still needs attention. Each waited 1 seconds for a person" in text
+        assert "1 of 2 pages still needs attention. 1 page waited 1 seconds for a person in vain" in text
         assert [data("show", page)["status"] for page in (opened, closed)] == ["ready", "refused"]
+
+
+def test_capture_in_a_window_reports_what_failed_or_led_to_another_page(command, data, tmp_path, window):
+    with LocalSite({"/gone": Route(500), "/moved": Route(302, headers={"Location": "/page"}),
+                    "/page": Route(body=b"<h1>The content</h1>")}) as site:
+        gone, moved, page = map(site.url, ("/gone", "/moved", "/page"))
+        (tmp_path / "answers" / "agent" / "task" / "answer_1.md").write_text(f"{gone} {moved} {page}")
+        status, text = command("capture", gone, "--window")
+        assert status == 1 and text.endswith("1 of 1 page still needs attention.\n")  # nobody could have helped
+        assert [found["url"] for found in data("capture", moved, page, "--window")] == [moved, page]
+        CacheFileSys(tmp_path / "cache" / "agent" / "task").remove(page)
+        assert [found["url"] for found in data("capture", moved, "--window")] == [moved]
+        assert data("show", page)["url"] == moved
 
 
 def test_decisions_about_pages(command, data, ids):
@@ -175,12 +196,22 @@ def test_files_from_another_browser_can_be_stored(command, data, ids, tmp_path, 
     assert (data("show", B)["type"], data("show", B)["text"]) == ("web", "")
 
 
-def test_pages_are_added_renamed_and_removed(command, data):
+def test_pages_are_added_and_removed(command, data):
     assert command("add", "example.com/new")[0] == 1  # to which task?
     assert data("add", "example.com/new", "--task", "task")[0]["status"] == "pending"
-    assert data("rename", A, "https://a.example.com/index")[0]["url"] == "https://a.example.com/index"
+    assert [page["url"] for page in data("list", "--all")] == [A, B, C, "https://example.com/new"]
     assert command("remove", "https://example.com/new")[0] == 0
-    assert [page["url"] for page in data("list", "--all")] == [A, B, C, "https://a.example.com/index"]
+    assert [page["url"] for page in data("list", "--all")] == [A, B, C]
+
+
+def test_output_to_a_pipe_can_have_any_character(cache, tmp_path):
+    cache.put_web(A, "价格 10 €", png())
+    cache.put_web(B, "half a character: \udc80", png())
+    for page, text in {A: "价格 10 €", B: "half a character: ?"}.items():
+        printed = subprocess.run([sys.executable, "-c", "from mind2web2.cli import main; raise SystemExit(main())",
+                                  "pages", "show", "agent", page], capture_output=True, check=True,
+                                 env={**os.environ, "PYTHONIOENCODING": "cp1252"}).stdout  # as on Windows
+        assert printed.decode("utf-8").endswith(f"{text}\n")
 
 
 def test_an_unknown_agent_is_an_error_that_names_the_known_ones(cache, capsys):

@@ -131,7 +131,7 @@ def test_the_crawl_captures_the_pages_that_only_the_cache_lists(tmp_path):
     cited, asked_for, failed = (f"https://docs.test/{name}" for name in ("cited", "Asked-For", "Seen-In-Evaluation"))
     write_answers(tmp_path, [f"Source: {cited}"])
     cache = task_cache(tmp_path)
-    cache.set_pending(asked_for)
+    cache.add(asked_for)
     cache.record_failure(cited, "HTTP 503")
     cache.record_failure(failed, "navigation failed: no response within 30s")
     site = CaseSensitiveSite({url: f"Page {url}" for url in (cited, asked_for, failed)})

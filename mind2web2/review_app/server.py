@@ -11,8 +11,11 @@ import asyncio
 import io
 import json
 import logging
+import mimetypes
+import os
 import socket
 import tempfile
+import threading
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,7 +32,7 @@ from ..capture_files import read_files
 from ..capture_window import CaptureWindow, Job, WindowError
 from ..citations import Line
 from ..config import EvaluatorConfig
-from ..review import AgentPages, CapturedPage, PageNotFound, agent_names
+from ..review import AgentPages, CapturedPage, Decision, PageNotFound, agent_names
 from ..utils.cache_filesys import CacheFileSys, Entry
 from ..utils.page_info_retrieval import Capture
 from ..utils.pdf import MAX_IMAGE_PAGES, pdf_page_image, pdf_pages, pdf_sizes
@@ -41,7 +44,11 @@ THUMBNAIL = (480, 600)
 """The size of a thumbnail, which shows the top of the page."""
 LOOK_EVERY = 1.0
 """How often to look for what other programs have changed, in seconds."""
-_FOREVER = {"Cache-Control": "private, max-age=31536000, immutable"}  # a stored file is named by its content
+
+# The types of the app's own files.  Programs can register others on Windows, with which a browser refuses the files
+for suffix, media_type in {".html": "text/html", ".js": "text/javascript", ".css": "text/css",
+                           ".svg": "image/svg+xml", ".woff2": "font/woff2"}.items():
+    mimetypes.add_type(media_type, suffix)
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -56,7 +63,6 @@ class Desk:
         self.config = EvaluatorConfig()
         self.closing = False
         self.window = CaptureWindow(self._store, logger, lambda job: self.tell(), **window_options)
-        self._jobs: Dict[Job, Tuple[str, CapturedPage]] = {}
         self._pages: Dict[str, AgentPages] = {}
         self._asking: Dict[str, asyncio.Lock] = {}
         self._news = asyncio.Event()
@@ -87,13 +93,13 @@ class Desk:
         yield _event("agent", {"agent": agent, "agents": self.agents(), "judge": {
             "width": config.image_max_width, "height": config.image_max_height, "pdf_pages": MAX_IMAGE_PAGES}})
         known: Dict[str, Any] = {}
-        jobs: List[Dict[str, Any]] = []
+        jobs: Optional[List[Dict[str, Any]]] = None  # told also if there are none: the page may know of some from before
         while not self.closing:
             news = self._news
             if (changes := await self.ask(agent, lambda pages: _changes(pages, known))) is not None:
                 yield _event("tasks", changes)
-            told, jobs = jobs, [{"id": page.id, "state": job.state, "message": job.message, "by_hand": job.by_hand}
-                                for job, (owner, page) in self._jobs.items() if owner == agent]
+            told, jobs = jobs, [{"id": page.id, "state": job.state, "message": job.message, "by_hand": job.by_hand,
+                                 "elsewhere": job.elsewhere} for job, page in self._jobs(agent)]
             if jobs != told:
                 yield _event("jobs", jobs)
             try:
@@ -106,29 +112,35 @@ class Desk:
     async def capture(self, agent: str, ids: List[str]) -> None:
         """Capture pages in the browser window, unless that is under way."""
         pages = await self.ask(agent, lambda pages: pages.by_ids(ids))
-        under_way = {page.id for job, (_, page) in self._jobs.items() if not job.over}
-        jobs = {Job(page.task_id, page.url, by_hand=page.looks_right): (agent, page)
-                for page in pages if page.id not in under_way}
-        self._jobs.update(jobs)
+        under_way = {page.id for job, page in self._jobs(agent) if not job.over}
         try:
-            await self.window.add(jobs)
+            await self.window.add([Job(page.url, by_hand=page.looks_right, owner=(agent, page))
+                                   for page in pages if page.id not in under_way])
         finally:
-            self._jobs = {job: page for job, page in self._jobs.items() if job in self.window.jobs}
             self.tell()
 
-    def jobs(self, agent: str, ids: Optional[List[str]] = None) -> List[Job]:
+    def under_way(self, agent: str, ids: Optional[List[str]] = None) -> List[Job]:
         """The agent's captures under way, all of them or those of some pages."""
-        return [job for job, (owner, page) in self._jobs.items()
-                if owner == agent and not job.over and (ids is None or page.id in ids)]
+        return [job for job, page in self._jobs(agent) if not job.over and (ids is None or page.id in ids)]
+
+    def _jobs(self, agent: str) -> List[Tuple[Job, CapturedPage]]:
+        return [(job, job.owner[1]) for job in self.window.jobs if job.owner[0] == agent]
 
     async def _store(self, job: Job, capture: Capture) -> None:
-        agent, page = self._jobs[job]
-        await self.ask(agent, lambda pages: pages.store(page, capture, confirmed=job.confirmed.is_set()))
+        agent, page = job.owner
+        await self.ask(agent, lambda pages: pages.store(page, capture, confirmed=job.confirmed))
 
     async def close(self) -> None:
         self.closing = True
         self.tell()
         await self.window.close()
+
+
+def _known(pages: AgentPages, task_id: str) -> str:
+    """The task that a request names, if there is such a task."""
+    if task_id not in pages.task_ids():
+        raise HTTPException(404, f"There is no task {task_id!r}")
+    return task_id
 
 
 def _event(name: str, data: Any) -> str:
@@ -187,6 +199,14 @@ def _answers(pages: AgentPages, task_id: str) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------ the files of a page
+
+
+def _kept(entry: Entry) -> Dict[str, str]:
+    """How long the open pages of the app may keep a file: forever, since its name stands for its content.
+
+    Only the entries of earlier versions, which have no time, are named by their URL.
+    """
+    return {"Cache-Control": "private, max-age=31536000, immutable" if entry.time else "no-cache"}
 
 
 def _thumbnail(cache: CacheFileSys, entry: Entry) -> bytes:
@@ -270,16 +290,16 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
 
     @app.get("/api/answers")
     async def answers(agent: str, task: str):
-        return await desk.ask(agent, lambda pages: _answers(pages, task))
+        return await desk.ask(agent, lambda pages: _answers(pages, _known(pages, task)))
 
     # ---- the files of a page
 
     async def stored(agent: str, task: str, file: str, type: str = "") -> Tuple[CacheFileSys, Entry]:
         def find(pages: AgentPages) -> Tuple[CacheFileSys, Entry]:
-            if task in pages.task_ids():
-                for entry in pages.cache(task).entries():
-                    if entry.stored and entry.file == file and type in ("", entry.type):
-                        return pages.cache(task), entry
+            cache = pages.cache(_known(pages, task))
+            for entry in cache.entries():
+                if entry.stored and entry.file == file and type in ("", entry.type):
+                    return cache, entry
             raise HTTPException(404, "Nothing is stored under this name")
         return await desk.ask(agent, find)
 
@@ -287,22 +307,22 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
     async def thumbnail(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file)
         async with drawing:
-            return Response(await asyncio.to_thread(_thumbnail, cache, entry), media_type="image/jpeg", headers=_FOREVER)
+            return Response(await asyncio.to_thread(_thumbnail, cache, entry), media_type="image/jpeg", headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/screenshot")
     async def screenshot(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file, "web")
-        return Response(await asyncio.to_thread(cache.screenshot, entry), media_type="image/jpeg", headers=_FOREVER)
+        return Response(await asyncio.to_thread(cache.screenshot, entry), media_type="image/jpeg", headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/text")
     async def text(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file)
-        return JSONResponse(await asyncio.to_thread(_text, cache, entry, desk.config.max_text_bytes), headers=_FOREVER)
+        return JSONResponse(await asyncio.to_thread(_text, cache, entry, desk.config.max_text_bytes), headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/sizes")
     async def sizes(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file, "pdf")
-        return JSONResponse(await asyncio.to_thread(lambda: pdf_sizes(cache.pdf(entry))), headers=_FOREVER)
+        return JSONResponse(await asyncio.to_thread(lambda: pdf_sizes(cache.pdf(entry))), headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/pages/{number}")
     async def pdf_page(agent: str, task: str, file: str, number: int):
@@ -314,36 +334,31 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
                 raise HTTPException(404, "The PDF has no such page")
             return _jpeg(pdf_page_image(data, number, desk.config.image_max_width), quality=80)
         async with drawing:
-            return Response(await asyncio.to_thread(draw), media_type="image/jpeg", headers=_FOREVER)
+            return Response(await asyncio.to_thread(draw), media_type="image/jpeg", headers=_kept(entry))
 
     # ---- what the person decides
 
-    async def change(request: PagesRequest, change: Callable[[AgentPages, CapturedPage], Any]) -> None:
-        def change_all(pages: AgentPages) -> None:
-            for page in pages.by_ids(request.ids):
-                change(pages, page)
-        await desk.ask(request.agent, change_all)
+    async def decide(request: PagesRequest, decision: Decision) -> None:
+        await desk.ask(request.agent, lambda pages: pages.decide(dict.fromkeys(pages.by_ids(request.ids), decision)))
         desk.tell()
 
     @app.post("/api/accept", status_code=204)
     async def accept(request: PagesRequest):
-        await change(request, AgentPages.accept)
+        # A capture that is under way would replace what the person keeps
+        await desk.window.skip(desk.under_way(request.agent, request.ids))
+        await decide(request, "accept")
 
     @app.post("/api/flag", status_code=204)
     async def flag(request: PagesRequest):
-        await change(request, AgentPages.flag)
+        await decide(request, "flag")
 
     @app.post("/api/clear", status_code=204)
     async def clear(request: PagesRequest):
-        await change(request, AgentPages.clear)
+        await decide(request, "clear")
 
     @app.post("/api/add")
     async def add(request: NewPage):
-        def add_page(pages: AgentPages) -> CapturedPage:
-            if request.task not in pages.task_ids():
-                raise HTTPException(404, f"There is no task {request.task!r}")
-            return pages.add(request.task, request.url)
-        page = await desk.ask(request.agent, add_page)
+        page = await desk.ask(request.agent, lambda pages: pages.add(_known(pages, request.task), request.url))
         desk.tell()
         return {"id": page.id}
 
@@ -356,6 +371,7 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
                 paths.append(Path(directory) / f"{number}{Path(file.filename or '').suffix.lower()}")
                 paths[-1].write_bytes(await file.read())
             capture = await read_files(paths, names={path: file.filename for path, file in zip(paths, files)})
+        await desk.window.skip(desk.under_way(agent, [id]))  # which would replace what the person stores
         await desk.ask(agent, lambda pages: pages.store(page, capture, confirmed=True))
         desk.tell()
 
@@ -367,17 +383,22 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
 
     @app.post("/api/capture/now", status_code=204)
     async def capture_now(request: PagesRequest):
-        for job in desk.jobs(request.agent, request.ids):
+        for job in desk.under_way(request.agent, request.ids):
             desk.window.confirm(job)
+
+    @app.post("/api/capture/again", status_code=204)
+    async def open_again(request: PagesRequest):
+        for job in desk.under_way(request.agent, request.ids):
+            await desk.window.reopen(job)
 
     @app.post("/api/capture/show", status_code=204)
     async def show(request: PagesRequest):
-        for job in desk.jobs(request.agent, request.ids)[:1]:
+        for job in desk.under_way(request.agent, request.ids)[:1]:
             await desk.window.show(job)
 
     @app.post("/api/capture/skip", status_code=204)
     async def skip(request: PagesRequest):
-        await desk.window.skip(desk.jobs(request.agent, request.ids or None))
+        await desk.window.skip(desk.under_way(request.agent, request.ids or None))
 
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
     app.add_middleware(LocalRequestGuard, allowed_hosts=allowed_hosts)
@@ -415,8 +436,8 @@ def serve(cache_dir: Path, answers_dir: Path, start: str, host: str = "127.0.0.1
 
     def started() -> None:
         print(f"The app is at {url}\nPress Ctrl+C to stop it.", flush=True)
-        if open_browser:
-            webbrowser.open(url)
+        if open_browser:  # in a thread, since some browsers let the caller wait until they are closed
+            threading.Thread(target=_open_browser, args=[url], daemon=True).start()
 
     app = create_app(cache_dir, answers_dir, start, [*LOOPBACK_HOSTS, ANY_ADDRESS if wildcard else host])
     try:
@@ -428,11 +449,22 @@ def serve(cache_dir: Path, answers_dir: Path, start: str, host: str = "127.0.0.1
 PORT = 8642
 
 
+def _open_browser(url: str) -> None:
+    """Show the app in the person's browser, unless that is one for the terminal, which could not show it."""
+    try:
+        browser = webbrowser.get()
+    except webbrowser.Error:
+        return
+    if browser.basename not in ("elinks", "links", "lynx", "w3m", "www-browser"):
+        browser.open(url)
+
+
 def _listen(host: str, port: Optional[int]) -> socket.socket:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     for candidate in (PORT, 0) if port is None else (port,):
         listening = socket.socket(family, socket.SOCK_STREAM)
-        listening.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != "nt":  # so that the port of an app that has just ended is free; on Windows, it is anyway
+            listening.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listening.bind((host, candidate))
             return listening

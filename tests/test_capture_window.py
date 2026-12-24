@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 import pytest
@@ -16,14 +17,20 @@ ARTICLE = b"<title>Article</title><h1>Mind2Web 2</h1>" + b"<p>Agentic search sys
 PDF = pdf_bytes("Findings of the paper")
 
 
-def guarded(content: Route) -> Route:
+def guarded(content: Route, then: str = "location.reload()") -> Route:
     """A page that shows a check until its button is pressed, which holds for every page of the site."""
     def respond(handler) -> Route:
         if "passed=1" in (handler.headers.get("Cookie") or ""):
             return content
         return Route(403, b"<title>Are you a robot?</title><button onclick=\"document.cookie = 'passed=1; path=/'; "
-                          b"location.reload()\">I am a person</button>")
+                          b"%s\">I am a person</button> <a href=/paper>Terms of use</a>" % then.encode())
     return Route(respond=respond)
+
+
+def for_members(content: Route) -> Route:
+    """A page for people who have logged in; the others are led to the login."""
+    return Route(respond=lambda handler: content if "member=1" in (handler.headers.get("Cookie") or "")
+                 else Route(302, headers={"Location": "/login"}))
 
 
 ROUTES = {
@@ -31,6 +38,13 @@ ROUTES = {
     "/guarded": guarded(Route(body=ARTICLE)),
     "/guarded-too": guarded(Route(body=ARTICLE)),
     "/guarded-paper": guarded(Route(body=PDF, headers={"Content-Type": "application/pdf"})),
+    "/guarded-by-the-start-page": guarded(Route(body=ARTICLE), then="location = '/'"),
+    "/": Route(body=b"<title>Home</title>" + b"<p>The latest articles.</p>" * 100),
+    "/for-members": for_members(Route(body=ARTICLE)),
+    "/login": Route(body=b"<title>Welcome</title><form action=/code><input type=password name=password><button>Log in</button></form>"),
+    "/code": Route(body=b"<title>Welcome</title>Enter the 6-digit code from your app.<form action=/member><input name=code>"
+                        b"<button>Go on</button></form>"),
+    "/member": Route(302, headers={"Location": "/", "Set-Cookie": "member=1; path=/"}),
     "/paper": Route(body=PDF, headers={"Content-Type": "application/pdf"}),
     "/tabs": Route(body=b"<title>Tabs</title><p id=text>Overview</p><button onclick=\"text.textContent = 'Details'\">"
                         b"Details</button>"),
@@ -49,15 +63,15 @@ class Run:
                                     channels=("chromium",), **options)
 
     async def store(self, job, capture):
-        self.stored[job.task_id] = capture
+        self.stored[job.owner] = capture
 
     def changed(self, job):
-        states = self.states.setdefault(job.task_id, [])
+        states = self.states.setdefault(job.owner, [])
         if states[-1:] != [job.state]:
             states.append(job.state)
 
     def job(self, path: str, **options) -> Job:
-        return Job(path, self.site.url(path), **options)
+        return Job(self.site.url(path), owner=path, **options)
 
 
 @pytest.fixture
@@ -145,6 +159,53 @@ def test_a_pdf_behind_a_check_is_captured(run_in_window):
     assert run_in_window(steps).stored["/guarded-paper"].pdf == PDF
 
 
+def test_nothing_is_captured_on_the_way_through_a_login(run_in_window, tmp_path):
+    async def steps(run):
+        await run.window.add([job := run.job("/for-members")])
+        await until(lambda: job.state == WAITING)
+        assert job.message == "The site asked to log in"
+        await job.tab.page.fill("input", "a password")
+        await job.tab.page.click("button")
+        await until(lambda: "Enter the 6-digit code" in job.message)
+        await job.tab.page.click("button")
+        await until(lambda: job.elsewhere)  # at the site's start page, as often after a login
+        assert (job.state, job.message) == (WAITING, "The tab shows another page than the cited one")
+        await asyncio.sleep(1.5)
+        assert run.stored == {}  # maybe the site asks for something more, so the person decides when to go on
+        await run.window.reopen(job)
+        await run.window.finish()
+
+    article = run_in_window(steps).stored["/for-members"]
+    assert "Agentic search systems" in article.text and article.final_url.endswith("/for-members")
+    preferences = json.loads((tmp_path / "profile" / "chromium" / "Default" / "Preferences").read_text())
+    assert preferences["credentials_enable_service"] is preferences["profile"]["password_manager_enabled"] is False
+
+
+def test_the_page_is_opened_again_if_the_site_shows_another_one_after_its_check(run_in_window):
+    async def steps(run):
+        await run.window.add([job := run.job("/guarded-by-the-start-page")])
+        await until(lambda: job.state == WAITING)
+        await job.tab.page.click("button")
+        await run.window.finish()
+
+    article = run_in_window(steps).stored["/guarded-by-the-start-page"]
+    assert "Agentic search systems" in article.text and article.final_url.endswith("/guarded-by-the-start-page")
+
+
+def test_a_pdf_that_the_person_opens_on_the_way_is_not_taken_for_the_page(run_in_window):
+    async def steps(run):
+        await run.window.add([job := run.job("/guarded")])
+        await until(lambda: job.state == WAITING)
+        await job.tab.page.click("text=Terms of use")
+        await until(lambda: job.tab.page.url.endswith("/guarded"))  # opened again, as another page was shown
+        await until(lambda: job.state == WAITING)
+        assert run.stored == {}
+        await job.tab.page.click("button")
+        await run.window.finish()
+
+    assert "Agentic search systems" in run_in_window(steps).stored["/guarded"].text
+
+
 def test_a_person_can_leave_pages_out(run_in_window):
     async def steps(run):
         closed, skipped, queued = jobs = [run.job("/guarded"), run.job("/guarded-too"), run.job("/guarded-paper")]
@@ -157,6 +218,64 @@ def test_a_person_can_leave_pages_out(run_in_window):
 
     run = run_in_window(steps)
     assert {states[-1] for states in run.states.values()} == {SKIPPED} and run.stored == {}
+
+
+def test_pages_are_left_out_while_the_window_opens_but_not_while_they_are_stored(run_in_window):
+    async def steps(run):
+        opening = asyncio.create_task(run.window.add([early := run.job("/guarded")]))
+        await until(lambda: early in run.window.jobs)
+        await run.window.skip([early])
+        assert early.state == SKIPPED
+        await opening
+
+        storing, store = asyncio.Event(), run.store
+
+        async def slow_store(job, capture):
+            storing.set()
+            await asyncio.sleep(0.5)
+            await store(job, capture)
+
+        run.window._store = slow_store
+        await run.window.add([late := run.job("/article")])
+        await storing.wait()
+        await run.window.skip([late])
+        assert late.state == STORED
+
+    assert list(run_in_window(steps).stored) == ["/article"]
+
+
+def test_pages_that_are_added_while_the_window_opens_are_captured(run_in_window):
+    async def steps(run):
+        await asyncio.gather(*(run.window.add([run.job(path)]) for path in ("/article", "/paper", "/tabs")))
+        assert len(run.window.jobs) == 3
+        await run.window.finish()
+
+    assert run_in_window(steps).stored.keys() == {"/article", "/paper", "/tabs"}
+
+
+def test_none_of_many_pages_is_left_out(run_in_window, monkeypatch):
+    paths = [f"/page-{number}" for number in range(16)]
+    for number, path in enumerate(paths):
+        monkeypatch.setitem(ROUTES, path, Route(body=ARTICLE, delay=number % 5 / 20))
+
+    async def steps(run):
+        await run.window.add([run.job(path) for path in paths])
+        await run.window.finish()
+
+    assert {states[-1] for states in run_in_window(steps).states.values()} == {STORED}
+
+
+def test_the_window_stays_open_without_its_first_tab(run_in_window):
+    async def steps(run):
+        first, *others = jobs = [run.job("/guarded"), run.job("/guarded-too"), run.job("/guarded-paper")]
+        await run.window.add(jobs)
+        await until(lambda: first.state == WAITING)
+        [start] = [page for page in first.tab.page.context.pages if page is not first.tab.page]
+        await start.close()
+        await first.tab.page.click("button")  # after which its tab, the last one, closes
+        await run.window.finish()
+
+    assert len(run_in_window(steps).stored) == 3
 
 
 def test_closing_the_window_leaves_out_what_is_not_over(run_in_window):

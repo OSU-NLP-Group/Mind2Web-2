@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 
 from judging import png
-from mind2web2.utils.cache_filesys import CacheFileSys
+from mind2web2.utils.cache_filesys import MAX_JPEG_SIDE, CacheFileSys
 
 PAGE, FINAL = "https://example.com/start", "https://example.org/Final"
 
@@ -88,25 +88,42 @@ def test_a_stored_page_whose_files_are_missing_is_captured_again(tmp_path, caplo
 
 # ------------------------------------------------------------------ changes
 
-def test_what_a_person_asks_for_and_decides_is_kept_with_the_page(tmp_path):
+def test_a_decision_is_kept_with_the_capture_that_it_is_about(tmp_path):
     cache = CacheFileSys(tmp_path)
     cache.put_web(PAGE, "the page", png())
-    assert cache.set_review(PAGE, "ok").review == "ok"
-    assert CacheFileSys(tmp_path).lookup(PAGE).review == "ok"
+    cache.set_reviews({PAGE + "/": "ok", FINAL: "ok"})  # one that is stored, in another spelling, and one without an entry
+    assert [(entry.url, entry.type, entry.review) for entry in CacheFileSys(tmp_path).entries()] == [
+        (PAGE, "web", "ok"), (FINAL, "pending", "ok")]
+    assert cache.lookup(FINAL) is None  # evaluation still captures it
 
-    moved = cache.rename(PAGE, FINAL)
-    assert (moved.url, moved.review, cache.text(cache.lookup(FINAL))) == (FINAL, "ok", "the page")
-    assert cache.lookup(PAGE) is None
-    cache.record_failure(PAGE, "HTTP 503")
-    with pytest.raises(ValueError, match="already has an entry"):
-        cache.rename(FINAL, PAGE)
-    assert cache.rename(PAGE, "https://example.com/right").type == "pending"  # the failure was the old URL's
+    for attempts in (1, 2):  # somebody has decided to go on without the page, however often it fails
+        failure = cache.record_failure(FINAL, "HTTP 503")
+        assert (failure.review, failure.attempts) == ("ok", attempts)
+    assert cache.put_web(FINAL, "the other page", png()).review == ""
+    assert cache.put_pdf(FINAL, b"%PDF-1.4", review="ok").review == cache.entry(FINAL).review == "ok"
+    cache.set_reviews({FINAL: "", "https://example.com/unknown": ""})
+    assert cache.entry(FINAL).review == ""
+    assert cache.entry("https://example.com/unknown") is None  # there was nothing to take back
 
-    assert cache.set_pending(FINAL).type == "pending"
-    assert cache.lookup(FINAL) is None and cache.entry(FINAL).review == ""  # evaluation captures it
-    assert files(tmp_path) == []
-    assert cache.remove(FINAL) and not cache.remove(FINAL)
-    assert [entry.url for entry in cache.entries()] == ["https://example.com/right"]
+
+def test_a_page_can_be_listed_without_losing_what_is_stored_for_it(tmp_path):
+    cache = CacheFileSys(tmp_path)
+    assert cache.add(PAGE).type == "pending" and cache.lookup(PAGE) is None
+    cache.put_web(PAGE, "the page", png())
+    assert (cache.add(PAGE + "/").type, cache.text(cache.lookup(PAGE))) == ("web", "the page")
+    assert cache.remove(PAGE) and not cache.remove(PAGE)
+    assert cache.entries() == [] and files(tmp_path) == []
+
+
+def test_a_capture_is_not_lost_when_somebody_decides_about_the_page_at_the_same_time(tmp_path):
+    urls = [f"https://example.com/{i}" for i in range(40)]
+    crawler, person = CacheFileSys(tmp_path), CacheFileSys(tmp_path)
+    with ThreadPoolExecutor(2) as pool:
+        captures = [pool.submit(crawler.put_pdf, url, b"%PDF") for url in urls]
+        decisions = [pool.submit(change) for url in urls
+                     for change in (lambda url=url: person.add(url), lambda url=url: person.set_reviews({url: "ok"}))]
+    assert not any(future.exception() for future in captures + decisions)
+    assert {entry.type for entry in person.entries()} == {"pdf"} and len(person.entries()) == 40
 
 
 def test_files_are_deleted_once_no_page_has_them(tmp_path):
@@ -123,9 +140,10 @@ def test_files_are_deleted_once_no_page_has_them(tmp_path):
 def test_an_entrys_version_tells_captures_apart(tmp_path):
     cache = CacheFileSys(tmp_path)
     first = cache.put_web(PAGE, "text", png())
-    assert cache.put_web(PAGE, "text", png()).version == cache.set_review(PAGE, "ok").version == first.version
+    cache.set_reviews({PAGE: "ok"})
+    assert cache.entry(PAGE).version == cache.put_web(PAGE, "text", png()).version == first.version
     others = [cache.put_web(PAGE, "other text", png()), cache.put_web(PAGE, "text", png(color=(0, 0, 9))),
-              cache.put_pdf(PAGE, b"%PDF-1.4"), cache.set_pending(PAGE), cache.record_failure(PAGE, "HTTP 503")]
+              cache.put_pdf(PAGE, b"%PDF-1.4"), cache.add(FINAL), cache.record_failure(FINAL, "HTTP 503")]
     assert len({first.version, *(entry.version for entry in others)}) == 6
 
 
@@ -139,9 +157,16 @@ def test_the_parts_of_a_screenshot_are_stored_as_one_jpeg_with_transparency_on_w
         assert image.getpixel((20, 10)) == (255, 255, 255) and image.getpixel((20, 45))[2] > 200
 
 
+def test_a_screenshot_is_cut_where_a_jpeg_must_end(tmp_path):
+    cache = CacheFileSys(tmp_path)
+    page = cache.put_web(PAGE, "text", png(20, 40_000), png(20, 40_000, color=(0, 0, 255)))
+    with Image.open(io.BytesIO(cache.screenshot(page))) as image:
+        assert image.size == (20, MAX_JPEG_SIDE) and image.getpixel((10, MAX_JPEG_SIDE - 1))[2] > 200
+
+
 def test_a_page_is_not_stored_without_a_readable_screenshot(tmp_path):
     cache = CacheFileSys(tmp_path)
-    for screenshot in ([b"not an image"], []):
+    for screenshot in ([b"not an image"], [png(400, 300)[:200]], []):
         with pytest.raises(ValueError):
             cache.put_web(PAGE, "text", *screenshot)
     assert cache.entries() == []
@@ -194,7 +219,7 @@ def test_instances_of_one_task_see_each_others_changes(tmp_path):
     crawler.put_web(PAGE, "crawled", png())
     assert manager.text(manager.lookup(PAGE)) == "crawled"
     manager.put_web(FINAL, "by hand", png())
-    crawler.set_review(PAGE, "ok")
+    crawler.set_reviews({PAGE: "ok"})
     manager.remove(PAGE)
     assert [entry.url for entry in crawler.entries()] == [FINAL]
 

@@ -201,7 +201,7 @@ def test_evaluate_says_at_the_start_how_many_cited_pages_the_judge_cannot_use(tm
     cache.record_failure("https://a.example/1", "blocked: HTTP 403", blocked=True)
     assert run_evaluate() == 0
     assert "The judge cannot use 1 of the 2 cited pages" in capsys.readouterr().out
-    cache.set_review("https://a.example/1", "ok")  # somebody has decided to go on without it
+    cache.set_reviews({"https://a.example/1": "ok"})  # somebody has decided to go on without it
     assert run_evaluate() == 0
     assert "The judge cannot use" not in capsys.readouterr().out
 

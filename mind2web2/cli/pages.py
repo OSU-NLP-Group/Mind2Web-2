@@ -21,7 +21,7 @@ from patchright.async_api import Error as PlaywrightError
 
 from . import _common
 from ..capture_files import read_files
-from ..capture_window import FAILED, LOADING, SKIPPED, STORED, WAITING, CaptureWindow, Job, WindowError
+from ..capture_window import FAILED, SKIPPED, STORED, WAITING, CaptureWindow, Job, WindowError
 from ..config import EvaluatorConfig
 from ..crawl import capture_page
 from ..pages import read_page
@@ -91,14 +91,12 @@ def register(subparsers) -> None:
                          help="A PDF; a page saved as .mhtml or .html, which is then rendered; or pictures of the page "
                               "from top to bottom (.png, .jpg), best with a file of its text (.md, .txt, or .html).")
 
-    add("accept", _accept, "Keep pages as they are, although something seems wrong with them.", "+")
-    add("flag", _flag, "Mark pages as wrong, so that they are captured again; they are used until then.", "+")
-    add("clear", _clear, "Take back 'accept' or 'flag'.", "+")
+    add("accept", _decide, "Keep pages as they are, although something seems wrong with them.", "+")
+    add("flag", _decide, "Mark pages as wrong, so that they are captured again; they are used until then.", "+")
+    add("clear", _decide, "Take back 'accept' or 'flag'.", "+")
     add("remove", _remove, "Delete what is stored for pages.", "+", json_output=False)
     command = add("add", _add, "List a page that is cited in a form that was not found, to capture it.")
     command.add_argument("url", help="URL of the page; --task names the task.")
-    command = add("rename", _rename, "Give a page another URL, under which the evaluation then finds it.", "")
-    command.add_argument("url", help="The new URL.")
 
 
 def run(args: argparse.Namespace) -> int:
@@ -191,51 +189,55 @@ def _capture(args: argparse.Namespace, pages: AgentPages) -> int:
         if not args.json:
             print(f"{word:<8}  {page.id}  {page.url}" + (f"  ({message})" if message else ""), flush=True)
 
-    after = asyncio.run(_capture_in_window(chosen, pages, args.wait, report) if args.window
-                        else _capture_without_window(chosen, pages, args.max_pages, report))
+    if args.window:
+        in_vain = asyncio.run(_capture_in_window(chosen, pages, args.wait, report))
+        advice = (f"{_count(in_vain, 'page')} waited {args.wait:.0f} seconds for a person in vain; --wait changes that."
+                  if in_vain else "")
+    else:
+        asyncio.run(_capture_without_window(chosen, pages, args.max_pages, report))
+        advice = "To capture them where a person can help: add --window"
+    after = list({page.id: page for page in pages.now(chosen)}.values())  # one may stand for another by now
     left = [page for page in after if page.needs_attention]
     if args.json:
         _print_json([_as_dict(page, pages) for page in after])
     elif left:
         print(f"{len(left)} of {_count(len(after), 'page')} still {'needs' if len(left) == 1 else 'need'} attention. "
-              + (f"Each waited {args.wait:.0f} seconds for a person; --wait changes that." if args.window else
-                 "To capture them where a person can help: add --window"))
+              f"{advice}".rstrip())
     else:
         print(f"Captured {_count(len(after), 'page')}; none needs attention any more.")
     return 1 if left else 0
 
 
-async def _capture_without_window(chosen: List[CapturedPage], pages: AgentPages, max_pages: int, report
-                                  ) -> List[CapturedPage]:
+async def _capture_without_window(chosen: List[CapturedPage], pages: AgentPages, max_pages: int, report) -> None:
     async with BatchBrowserManager(max_retries=1, max_concurrent_pages=max_pages) as browser:
-        async def capture(page: CapturedPage) -> CapturedPage:
+        async def capture(page: CapturedPage) -> None:
             await capture_page([page.url], pages.cache(page.task_id), browser, logger)
-            [after] = pages.find(page.url, [page.task_id])
+            [after] = pages.now([page])
             report(after, after.status, after.finding.message if after.finding else "")
-            return after
-        return await asyncio.gather(*map(capture, chosen))
+        await asyncio.gather(*map(capture, chosen))
 
 
-async def _capture_in_window(chosen: List[CapturedPage], pages: AgentPages, patience: float, report
-                             ) -> List[CapturedPage]:
-    by_job = {}
+async def _capture_in_window(chosen: List[CapturedPage], pages: AgentPages, patience: float, report) -> int:
+    """Returns how many pages waited for a person until their time was over."""
+    told, waited = set(), set()
 
     async def store(job: Job, capture: Capture) -> None:
-        await asyncio.to_thread(pages.store, by_job[job], capture)
+        await asyncio.to_thread(pages.store, job.owner, capture)
 
     def changed(job: Job) -> None:
-        if job.state in (WAITING, STORED, FAILED, SKIPPED):
-            report(by_job[job], job.state, job.message)
+        if job.state == WAITING:
+            waited.add(job)
+        if job.state in (WAITING, STORED, FAILED, SKIPPED) and (job, job.state, job.message) not in told:
+            told.add((job, job.state, job.message))
+            report(job.owner, job.state, job.message)
 
-    for page in chosen:
-        by_job[Job(page.task_id, page.url)] = page
     window = CaptureWindow(store, logger, changed, patience=patience)
     try:
-        await window.add(by_job)
+        await window.add([Job(page.url, owner=page) for page in chosen])
         await window.finish()
     finally:
         await window.close()
-    return [pages.find(page.url, [page.task_id])[0] for page in chosen]
+    return sum(job.state == FAILED for job in waited)
 
 
 def _store(args: argparse.Namespace, pages: AgentPages) -> int:
@@ -244,16 +246,9 @@ def _store(args: argparse.Namespace, pages: AgentPages) -> int:
     return _print_pages([pages.store(page, capture, confirmed=True)], pages, args.json)
 
 
-def _accept(args: argparse.Namespace, pages: AgentPages) -> int:
-    return _print_pages([pages.accept(page) for page in _pages(args, pages)], pages, args.json)
-
-
-def _flag(args: argparse.Namespace, pages: AgentPages) -> int:
-    return _print_pages([pages.flag(page) for page in _pages(args, pages)], pages, args.json)
-
-
-def _clear(args: argparse.Namespace, pages: AgentPages) -> int:
-    return _print_pages([pages.clear(page) for page in _pages(args, pages)], pages, args.json)
+def _decide(args: argparse.Namespace, pages: AgentPages) -> int:
+    """``accept``, ``flag``, or ``clear``, which :meth:`AgentPages.decide` calls the same."""
+    return _print_pages(pages.decide(dict.fromkeys(_pages(args, pages), args.action)), pages, args.json)
 
 
 def _remove(args: argparse.Namespace, pages: AgentPages) -> int:
@@ -267,9 +262,6 @@ def _add(args: argparse.Namespace, pages: AgentPages) -> int:
         raise ValueError("Name the task of the page with --task")
     return _print_pages([pages.add(args.tasks[0], args.url)], pages, args.json)
 
-
-def _rename(args: argparse.Namespace, pages: AgentPages) -> int:
-    return _print_pages([pages.rename(_one(pages.find(args.page, args.tasks)), args.url)], pages, args.json)
 
 
 # ------------------------------------------------------------------ what they share

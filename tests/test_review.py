@@ -58,16 +58,32 @@ def test_what_other_programs_change_is_listed(cache, pages, write_answer):
     assert listed(pages) == {A: ("ready", False, (1,)), B: ("pending", True, (1,))}
 
 
-def test_a_page_that_another_one_was_redirected_to_is_not_missing(cache, pages, write_answer):
+def test_a_page_is_not_missing_if_the_capture_of_another_one_was_redirected_to_it(cache, pages, write_answer):
     write_answer(1, f"{A} leads to {B}")
+    write_answer(2, B)
     cache.put_web(A, "The content of page b", png(), final_url=B)
-    assert listed(pages) == {A: ("ready", False, (1,))}
+    for own_entry in (lambda: None, lambda: cache.add(B), lambda: cache.record_failure(B, "blocked: HTTP 403")):
+        own_entry()  # which evaluation does not use
+        assert listed(pages) == {A: ("ready", False, (1, 2))}
+        [page] = pages.find(B)
+        assert page.url == A and pages.passages(page).keys() == {1, 2}
+    cache.put_web(B, "The content of page b", png())
+    assert listed(pages) == {A: ("ready", False, (1,)), B: ("ready", False, (1, 2))}
 
 
-def test_an_id_names_a_page_of_one_task(pages, write_answer):
+def test_a_page_that_is_listed_under_another_one_afterwards_is_found(pages, write_answer):
+    write_answer(1, f"{A} leads to {B}")
+    [first, second] = pages.pages("task")
+    pages.store(first, Capture(text="The content", screenshot=[png()], final_url=B))
+    assert [page.url for page in pages.now([first, second])] == [A, A]
+    assert pages.store(second, Capture(error="HTTP 503")).url == A
+
+
+def test_an_id_names_a_page_of_one_task(pages, write_answer, tmp_path):
     write_answer(1, A)
     write_answer(1, A, task_id="other")
     found = pages.find(A)
+    assert AgentPages("agent", tmp_path / "cache", tmp_path / "answers").by_ids([found[1].id, found[0].id]) == found[::-1]
     assert [page.task_id for page in found] == ["other", "task"] and len({page.id for page in found}) == 2
     assert pages.find(found[1].id) == [found[1]] and pages.find(A, ["task"]) == [found[1]]
     with pytest.raises(PageNotFound, match="'agent' has the ID or the URL 'nothing'"):
@@ -78,15 +94,24 @@ def test_a_decision_holds_until_the_page_is_captured_again(cache, pages):
     cache.record_failure(A, "HTTP 503")
     [page] = pages.find(A)
     assert (page.status, page.needs_attention) == ("failed", True)
-    page = pages.accept(page)
+    [page] = pages.decide({page: "flag"})
+    assert page.status == "failed"  # it is to be captured again anyway
+    [page] = pages.decide({page: "accept"})
     assert (page.status, page.needs_attention) == ("accepted", False)
+    assert pages.store(page, Capture(error="HTTP 503")).status == "accepted"
     page = pages.store(page, Capture(text="The content", screenshot=[png()], final_url=A))
     assert (page.status, page.needs_attention) == ("ready", False)
-    page = pages.flag(page)
+    [page] = pages.decide({page: "flag"})
     assert (page.status, page.needs_attention) == ("flagged", True) and cache.lookup(A) is not None  # used until then
     page = pages.store(page, Capture(error="blocked: HTTP 403", blocked=True))
     assert page.status == "flagged" and cache.lookup(A).stored  # what is stored is better than nothing
-    assert pages.clear(page).status == "ready"
+    assert pages.decide({page: "clear"})[0].status == "ready"
+
+
+def test_a_pdf_that_cannot_be_read_needs_attention(cache, pages):
+    cache.put_pdf(A, pdf_bytes("A paper")[:300])
+    [page] = pages.find(A)
+    assert (page.status, page.finding.message) == ("failed", "The PDF cannot be read")
 
 
 def test_what_a_person_has_seen_is_accepted_although_something_seems_wrong(pages, write_answer):
@@ -101,24 +126,21 @@ def test_what_a_person_has_seen_is_accepted_although_something_seems_wrong(pages
 def test_a_page_that_was_never_captured_can_be_accepted(cache, pages, write_answer):
     write_answer(1, A)
     [page] = pages.find(A)
-    assert pages.accept(page).status == "accepted"
+    assert pages.decide({page: "accept"})[0].status == "accepted"
     assert cache.lookup(A) is None  # evaluation still captures it
 
 
-def test_pages_can_be_added_renamed_and_removed(cache, pages):
+def test_pages_can_be_added_and_removed(cache, pages):
     added = pages.add("task", " b.example.com/page ")
     assert (added.url, added.status) == (B, "pending")
     assert pages.add("task", "http://www.b.example.com/page/") == added  # listed already
     cache.put_web(A, "The content", png())
     [page] = pages.find(A)
-    renamed = pages.rename(page, C)
-    assert (renamed.url, renamed.status) == (C, "ready")
-    with pytest.raises(ValueError, match="already has an entry"):
-        pages.rename(renamed, B)
+    assert pages.add("task", A) == page and cache.lookup(A).stored
     for wrong in ("not a url", "javascript:alert(1)"):
         with pytest.raises(ValueError, match="not the URL of a web page"):
             pages.add("task", wrong)
-    assert (pages.remove(renamed), pages.remove(renamed)) == (True, False)
+    assert (pages.remove(page), pages.remove(page)) == (True, False)
     assert list(listed(pages)) == [B]
 
 
@@ -134,6 +156,10 @@ CONTENT = "Ordinary content of a page. "
     ("Performance and security by Cloudflare", "check"),
     ("Please log in to continue", "login"),
     ("You must be logged in", "login"),
+    ("Two-step verification\nEnter the 6-digit code from your app", "login"),
+    ("Check your phone. We sent a notification to it.", "login"),
+    ("We have texted you a new security code.", "login"),
+    ("Verify it’s you", "login"),
     ("502 Bad Gateway nginx", "error"),
     ("This site can’t be reached", "error"),
     ("Oops! 404 - Page not found. Something went wrong.", "missing"),
@@ -146,6 +172,7 @@ CONTENT = "Ordinary content of a page. "
     (CONTENT * 200 + "Access denied. Please log in. 404 not found.", None),  # an article that uses the words
     ("Contact us. This site is protected by reCAPTCHA and the Google Privacy Policy applies.", None),
     ("The road was blocked on Monday. Log in | Sign up | Search", None),
+    ("The editors sent the authors a list of the code changes.", None),
 ])
 def test_the_text_of_a_page_tells_what_seems_wrong_with_it(text, kind):
     finding = find_in_page(text, "https://example.com/page")
@@ -156,6 +183,9 @@ def test_the_text_of_a_page_tells_what_seems_wrong_with_it(text, kind):
 @pytest.mark.parametrize("url, final_url, title, status, text, kind", [
     ("https://example.com/a", "https://example.com/login?next=/a", "", None, "Welcome back", "login"),
     ("https://example.com/login", "https://example.com/login", "", None, "Welcome back", None),
+    ("https://example.com/a", "https://accounts.example.com/x?next=/a", "", None, "Welcome back", "login"),
+    ("https://accounts.example.com/a", "https://accounts.example.com/b", "", None, "Welcome back", None),
+    ("https://example.com/a", "https://consent.example.com/m?continue=/a", "", None, "Before you continue", "check"),
     ("https://example.com/old/page", "https://example.com/", "", None, "Welcome", "missing"),
     ("https://example.com/en", "https://example.com/en/", "", None, "Welcome", None),
     ("https://example.com/a", "", "Just a moment...", None, "Checking", "check"),

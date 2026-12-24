@@ -18,7 +18,7 @@ def register(subparsers) -> None:
                         help="Agent whose pages to show first; the app can switch to any other. Default: the first one.")
     _common.add_cache_dir(parser)
     _common.add_answers_dir(parser)
-    parser.add_argument("--port", type=_common.positive_int, default=None,
+    parser.add_argument("--port", type=_common.port, default=None,
                         help="Port of the app (default: 8642, or another one if that is in use).")
     parser.add_argument("--host", default="127.0.0.1",
                         help="Address to listen on (default: %(default)s). With 0.0.0.0, anyone who can reach this "
@@ -40,6 +40,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         serve(args.cache_dir, args.answers_dir, args.agent, args.host, args.port, open_browser=not args.no_browser)
     except OSError as exc:
-        print(f"The app cannot listen on {args.host}, port {args.port}: {exc}", file=sys.stderr)
+        where = args.host + (f", port {args.port}" if args.port else "")
+        print(f"The app cannot listen on {where}: {exc.strerror or exc}", file=sys.stderr)
         return 1
     return 0

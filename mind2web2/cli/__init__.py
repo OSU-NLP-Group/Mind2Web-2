@@ -19,6 +19,8 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import io
+import sys
 
 from . import cache, evaluate, metrics, pages, report, review, validate
 
@@ -38,5 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):  # not one that a caller has put in its place
+            # Pages and answers contain any character.  For a file or a pipe, Windows would choose an encoding that lacks
+            # most of them, and no encoding has the halves of characters that some PDFs yield
+            stream.reconfigure(encoding=None if stream.isatty() else "utf-8", errors="replace")
     args = build_parser().parse_args(argv)
     return args.run(args)

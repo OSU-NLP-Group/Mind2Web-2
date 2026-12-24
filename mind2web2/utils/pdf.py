@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
 import pypdfium2
@@ -22,6 +23,16 @@ logging.getLogger("pypdfium2").setLevel(logging.ERROR)  # it warns about forms o
 def is_pdf(data: bytes) -> bool:
     """Whether ``data`` is the beginning of a PDF file; some have other bytes before the PDF header."""
     return b"%PDF-" in data[:1024]
+
+
+def pdf_is_readable(source: bytes | Path) -> bool:
+    """Whether the first page of a PDF can be read; if not, the judge gets nothing of the file."""
+    with _PDFIUM:
+        try:
+            with pypdfium2.PdfDocument(source) as document:
+                return len(document) > 0 and document[0].get_textpage() is not None
+        except pypdfium2.PdfiumError:
+            return False
 
 
 def pdf_sizes(data: bytes) -> List[Tuple[float, float]]:

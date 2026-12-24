@@ -18,10 +18,12 @@ The app opens in your browser with the pages that need attention. Each says what
 
 1. **Click "Capture … in Chrome".** A window of Google Chrome opens and loads the pages. A page that shows its content is captured at once, and its tab closes.
 2. **Help with the tabs that stay open.** Pass the site's check, or log in. The page is then captured by itself. The app shows in blue which pages wait for you.
+   - If the site shows another page after the login, click **Open the page again** in the app.
+   - If the tab shows the content but nothing happens, click **Capture now**.
 3. **Decide about the rest.** Click a page to see it next to the passages that cite it.
-   - If you can open the page in another browser, save it there as PDF or MHTML, or take a picture of it, and drop the file on the app.
-   - If nobody can open the page, press <kbd>A</kbd> to keep it as it is. It then no longer needs attention, and the judge treats it as unavailable.
-4. **Look over all pages.** Problems are found by the text of a page, so some go unnoticed, for example a banner that covers the content. Press <kbd>X</kbd> to flag such a page, and <kbd>C</kbd> to capture it again. Since only you know what is wrong with it, it is captured when you press **Capture now**.
+   - If you can open the page in another browser, save it there as PDF or MHTML, or take a picture of it. Then drop the file on the open page, or on its thumbnail.
+   - If nobody can open the page, press <kbd>A</kbd> to keep it as it is. It then no longer needs attention. The judge gets what was captured, or learns that the page is unavailable if its capture failed.
+4. **Look over all pages.** Problems are found by the text of a page, so some go unnoticed, for example a banner that covers the content. Press <kbd>X</kbd> to flag such a page, and <kbd>C</kbd> to capture it again. Since only you know what is wrong with it, Chrome waits until you click **Capture now**.
 
 <div align="center">
   <img src="../assets/review_page.jpg" alt="An open page: the passages that cite it on the left, its screenshot on the right" width="900"/>
@@ -29,7 +31,7 @@ The app opens in your browser with the pages that need attention. Each says what
 
 An open page shows what the judge gets: the screenshot down to where it is cut, and the text. The whole app can be used with the keyboard, and <kbd>?</kbd> lists the keys.
 
-**Logins.** The Chrome window has a profile of its own, in `~/.mind2web2/browser`. What you do there counts for all pages that follow, also on other days. To forget it, delete the folder. Without Google Chrome, the window is that of Chromium.
+**Logins.** The Chrome window has a profile of its own, in `~/.mind2web2/browser`. What you do there counts for all pages that follow, also on other days. It saves no passwords. To forget everything else, delete the folder. Without Google Chrome, the window is that of Chromium.
 
 **Servers without a screen.** Start the app there with `--no-browser`, forward its port with `ssh -L 8642:127.0.0.1:8642 <server>`, and open `http://127.0.0.1:8642` on your computer. You can then look at pages, decide about them, and store files. The Chrome window needs a screen. To use it, copy `answers/<agent_name>/` and `cache/<agent_name>/` to your computer, and start the app there.
 
@@ -50,8 +52,7 @@ uv run mind2web2 pages accept <agent_name> 1a2b3c4d     # keep a page as it is
 | `capture [<page> ...]` | Captures the given pages again, or all that need attention. With `--window`, a page waits for a person for up to 5 minutes, or for the seconds given with `--wait`. |
 | `store <page> <file> ...` | Stores files as the content of a page: a PDF, a page saved as MHTML or HTML, or pictures from top to bottom, best with a file of the text. |
 | `accept`, `flag`, `clear` | Keep pages as they are, mark them to be captured again, or take either back. |
-| `add <url> --task <task_id>` | Lists a page that an answer cites in a form that was not recognized. |
-| `rename <page> <url>` | Gives a page another URL, for example if the one in the answer was not read to its end. |
+| `add <url> --task <task_id>` | Lists a page whose URL was not recognized in the answer, or not to its end, for example because it is split over two lines. |
 | `remove <page> ...` | Deletes what is stored for pages. |
 
 - `<page>` is an ID from `list`, which stays the same, or the page's URL in any spelling.
@@ -81,7 +82,7 @@ In Claude Code, `/review-pages <agent_name>` starts these steps.
 | `ready` | Nothing seems wrong. | no |
 | `pending` | Nobody has tried to capture the page yet. The evaluation does so when a check needs it. | yes |
 | `refused` | The site refused the browser. | yes |
-| `failed` | The page could not be loaded. | yes |
+| `failed` | The page could not be loaded, or its PDF cannot be read. | yes |
 | `check` | The capture reads like a bot check or a refusal. | yes |
 | `login` | The capture asks to log in. | yes |
 | `error` | The capture reads like an error message. | yes |

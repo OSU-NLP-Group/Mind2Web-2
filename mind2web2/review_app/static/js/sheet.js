@@ -1,11 +1,12 @@
 // The contact sheet: every page as a small picture, by task.
 
 import { html, Component, useEffect, useLayoutEffect, useRef, useState } from "../vendor/htm-preact.js";
-import { LABELS, Mark, MarkOn, address, count, reasonOf } from "./parts.js";
-import { allPages, fileUrl, notify, openPage, set, show, state, underWay } from "./store.js";
+import { LABELS, Mark, MarkOn, address, count, hasFiles, hasLeft, reasonOf } from "./parts.js";
+import { allPages, fileUrl, notify, openPage, pageOf, set, show, state, storeFiles, underWay } from "./store.js";
 
 /** What a tile says on the page's picture, or instead of it, and whose word that is. */
-function wordOn(page, job) {
+function wordOn(page, job, dropping) {
+  if (dropping) return ["you", "Store the file as this page"];
   if (job?.state === "waiting") return ["you", job.by_hand ? "Ready for you in Chrome" : "Waits for you in Chrome"];
   if (job?.state === "loading") return ["work", "Loading in Chrome"];
   if (job?.state === "queued") return ["work", "In line"];
@@ -20,17 +21,17 @@ class Tile extends Component {
     return Object.keys(next).some((name) => next[name] !== this.props[name]);
   }
 
-  render({ page, job, current, selected, fresh, onPick }) {
-    const [whose, word] = wordOn(page, job);
+  render({ page, job, current, selected, fresh, dropping, onPick }) {
+    const [whose, word] = wordOn(page, job, dropping);
     const [site, path] = address(page);
     return html`
       <a id=${`tile-${page.id}`} class=${`tile ${current ? "current" : ""} ${selected ? "selected" : ""}`}
         href=${`#/${encodeURIComponent(state.agent)}/${state.filter}/${page.id}`} tabindex=${current ? 0 : -1}
         aria-label=${`${site}${path}: ${word || LABELS[page.status]}`} title=${page.url} onClick=${(event) => onPick(event, page)}>
-        <span class=${`frame ${page.file ? "" : "unexposed"} ${job ? job.state : ""}`}>
+        <span class=${`frame ${page.file ? "" : "unexposed"} ${dropping ? "waiting" : job ? job.state : ""}`}>
           ${page.file ? html`<img class=${fresh ? "fresh" : ""} key=${page.file} src=${fileUrl(page, "thumbnail")} alt=""
               loading="lazy" decoding="async" draggable=${false} />`
-            : html`<span class="reason"><b>${word}</b>${!job && !["accepted", "pending"].includes(page.status) && html`<span>${reasonOf(page)}</span>`}
+            : html`<span class="reason"><b>${word}</b>${!job && !dropping && !["accepted", "pending"].includes(page.status) && html`<span>${reasonOf(page)}</span>`}
                 <q>${page.cited_for}</q></span>`}
           ${page.file && word && html`<span class=${`word ${whose}`}>${word}</span>`}
           <${MarkOn} page=${page} />
@@ -81,14 +82,20 @@ export function move(sections, across, down, select) {
     next = best?.page ?? order[at];
   }
   const selected = select ? new Set([...state.selected, state.current ?? next.id, next.id]) : state.selected;
-  set({ current: next.id, selected });
-  const tile = document.getElementById(`tile-${next.id}`);
+  set({ selected });
+  goTo(next.id);
+}
+
+/** Make a page of the sheet the current one. */
+export function goTo(id) {
+  set({ current: id });
+  const tile = document.getElementById(`tile-${id}`);
   tile?.focus({ preventScroll: true });
   tile?.scrollIntoView({ block: "nearest" });
 }
 
 /** The pages of a task.  Under "To look at" these are few, so that several tasks share a row of `columns` tiles. */
-function Section({ task, pages, columns }) {
+function Section({ task, pages, columns, over }) {
   const attention = pages.filter((page) => page.attention).length;
   const all = state.filter === "all";
   return html`
@@ -100,7 +107,8 @@ function Section({ task, pages, columns }) {
           <button class="plain" onClick=${() => set({ dialog: { name: "add", task: task.id } })}>Add a page</button>`}
       </header>
       ${pages.map((page) => html`<${Tile} key=${page.id} page=${page} job=${underWay(page.id)} onPick=${pick}
-        current=${page.id === state.current} selected=${state.selected.has(page.id)} fresh=${state.fresh.has(page.id)} />`)}
+        current=${page.id === state.current} selected=${state.selected.has(page.id)} fresh=${state.fresh.has(page.id)}
+        dropping=${page.id === over} />`)}
     </section>`;
 }
 
@@ -163,16 +171,27 @@ export function Sheet({ sections }) {
     addEventListener("tilesize", look);
     return () => { watch.disconnect(); removeEventListener("tilesize", look); };
   }, [!sections.length]);
-  useLayoutEffect(() => { // back at the sheet: where the person left it
-    if (state.open) return;
-    const tile = document.getElementById(`tile-${state.current}`);
-    tile?.focus({ preventScroll: true });
-    tile?.scrollIntoView({ block: "nearest" });
-  }, [state.open]);
+  useLayoutEffect(() => { if (!state.open) goTo(state.current); }, [state.open]); // back at the sheet: where the person left it
+  const [over, setOver] = useState(null); // the page on whose tile the person holds a file
+  const pageAt = ({ target }) => pageOf(target.closest(".tile")?.id.slice(5));
+  const drag = (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    setOver(pageAt(event)?.id ?? null);
+  };
+  const drop = (event) => {
+    setOver(null);
+    const { files } = event.dataTransfer;
+    if (!files.length) return;
+    event.preventDefault();
+    if (pageAt(event)) storeFiles(pageAt(event), files);
+    else notify("Drop the file on the page that it shows", { problem: true });
+  };
   if (!sections.length) return html`<main class="sheet"><${Nothing} /></main>`;
   return html`
     ${sections.length > 1 && html`<${Rail} sections=${sections} at=${at} />`}
-    <main class="sheet" ref=${sheet} onScroll=${follow}>
-      ${sections.map(({ task, pages }) => html`<${Section} key=${task.id} task=${task} pages=${pages} columns=${columns} />`)}
+    <main class="sheet" ref=${sheet} onScroll=${follow} onDragEnter=${drag} onDragOver=${drag} onDrop=${drop}
+      onDragLeave=${(event) => hasLeft(event) && setOver(null)}>
+      ${sections.map(({ task, pages }) => html`<${Section} key=${task.id} task=${task} pages=${pages} columns=${columns} over=${over} />`)}
     </main>`;
 }

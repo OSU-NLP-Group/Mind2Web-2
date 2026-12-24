@@ -1,7 +1,7 @@
 // Small parts that the sheet and the open page share.
 
 import { html, useEffect, useRef } from "../vendor/htm-preact.js";
-import { capture, decide, decodeURI_, dismiss, set, state, underWay } from "./store.js";
+import { capture, decide, decodeURI_, dismiss, isLast, set, state, underWay } from "./store.js";
 
 // What seems wrong with a page, or has been decided, in a few words
 export const LABELS = {
@@ -26,6 +26,12 @@ export function address(page) {
 
 /** Why a page was not captured, without what its label says already. */
 export const reasonOf = (page) => page.message.replace(/^[^:“]*: /, "").replace(/^\w/, (letter) => letter.toUpperCase());
+
+/** Whether what a person drags over the app are files. */
+export const hasFiles = (event) => event.dataTransfer.types.includes("Files");
+
+/** Whether what they drag has left the whole part of the app that listens, and not only one element in it. */
+export const hasLeft = ({ currentTarget, relatedTarget }) => !currentTarget.contains(relatedTarget);
 
 export const Key = ({ children }) => html`<kbd aria-hidden="true">${children}</kbd>`;
 
@@ -64,7 +70,7 @@ export function Decisions({ pages }) {
   const attention = pages.some((page) => page.attention);
   const decided = all("accepted", "flagged");
   return html`
-    ${decided && html`<button onClick=${() => decide("clear", pages)}>Take back <${Key}>Z<//></button>`}
+    ${decided && html`<button onClick=${() => decide("clear", pages)}>Take back</button>`}
     ${!all("accepted", "ready", "missing") && !decided && html`
       <button onClick=${() => decide("accept", pages)}>Keep as ${some ? "they are" : "it is"} <${Key}>A<//></button>`}
     ${pages.every((page) => page.file) && !all("flagged") && html`
@@ -75,10 +81,10 @@ export function Decisions({ pages }) {
 
 export function Notices() {
   return html`<div class="notices" role="status">${state.notices.map((notice) => html`
-    <div key=${notice.id} class=${`notice ${notice.problem ? "problem" : ""}`}>
+    <div key=${notice.id} class=${`notice ${notice.problem ? "problem" : ""} ${notice.leaving ? "leaving" : ""}`}>
       <span>${notice.text}</span>
-      ${notice.undo && html`<button onClick=${notice.undo}>Undo <${Key}>Z<//></button>`}
-      <button class="close" aria-label="Dismiss" onClick=${() => dismiss(notice.id)}>×</button>
+      ${notice.undo && html`<button disabled=${notice.leaving} onClick=${notice.undo}>Undo ${isLast(notice.undo) && html`<${Key}>Z<//>`}</button>`}
+      <button class="close" aria-label="Dismiss" disabled=${notice.leaving} onClick=${() => dismiss(notice)}>×</button>
     </div>`)}</div>`;
 }
 

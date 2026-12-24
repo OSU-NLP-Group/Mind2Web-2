@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Literal, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from PIL import Image
 
@@ -43,6 +43,8 @@ except ImportError:  # Windows: changes exclude each other only within one Cache
 
 INDEX_FILE = "index.json"
 _EXTENSIONS = {"web": (".txt", ".jpg"), "pdf": (".pdf",)}
+MAX_JPEG_SIDE = 65_500
+"""The most pixels that a JPEG can have in a row or a column."""
 
 logger = logging.getLogger(__name__)
 
@@ -147,56 +149,52 @@ class CacheFileSys:
 
     # ------------------------------------------------------------------ changes
 
-    def put_web(self, url: str, text: str, *screenshot: bytes, final_url: Optional[str] = None) -> Entry:
+    def put_web(self, url: str, text: str, *screenshot: bytes, final_url: Optional[str] = None, review: str = ""
+                ) -> Entry:
         """Store a web page for ``url``, in place of what its entry held.
 
         ``screenshot`` is one image, or several that show the page from top to
-        bottom, and ``final_url`` the URL that the page was served at, after
-        redirects.  Raises ``ValueError`` if an image cannot be read.
+        bottom; what a JPEG cannot hold is cut off, far below what the judge
+        sees.  ``final_url`` is the URL that the page was served at, after
+        redirects, and ``review`` what a person has decided about this capture.
+        Raises ``ValueError`` if an image cannot be read.
         """
         files = {".txt": text.encode("utf-8", errors="replace"), ".jpg": _to_jpeg(screenshot)}
-        return self._store("web", url, files, final_url)
+        return self._store("web", url, files, final_url, review)
 
-    def put_pdf(self, url: str, data: bytes, final_url: Optional[str] = None) -> Entry:
+    def put_pdf(self, url: str, data: bytes, final_url: Optional[str] = None, review: str = "") -> Entry:
         """Store a PDF for ``url``, as :meth:`put_web` stores a web page."""
-        return self._store("pdf", url, {".pdf": data}, final_url)
+        return self._store("pdf", url, {".pdf": data}, final_url, review)
 
     def record_failure(self, url: str, reason: str, *, blocked: bool = False) -> Entry:
-        """Record that ``url`` could not be captured, unless its page has been stored meanwhile; returns its entry."""
-        with self._changing() as entries:
-            key = page_key(url)
-            previous = entries.get(key)
-            if previous is not None and previous.stored and all(p.exists() for p in self.files(previous)):
-                return previous
-            attempts = previous.attempts + 1 if previous is not None else 1
-            entries[key] = Entry(url, "failed", time=_now(), reason=reason, blocked=blocked, attempts=attempts)
-            return entries[key]
+        """Record that ``url`` could not be captured, unless its page has been stored meanwhile; returns its entry.
 
-    def set_pending(self, url: str) -> Entry:
-        """List the page of ``url`` as one to capture, deleting what is stored for it."""
-        with self._changing() as entries:
-            entries[page_key(url)] = Entry(url, "pending", time=_now())
-            return entries[page_key(url)]
-
-    def set_review(self, url: str, review: str) -> Entry:
-        """Record what a person decided about the entry of ``url``; raises ``KeyError`` if there is none."""
-        with self._changing() as entries:
-            entries[page_key(url)] = replace(entries[page_key(url)], review=review)
-            return entries[page_key(url)]
-
-    def rename(self, url: str, new_url: str) -> Entry:
-        """Move the entry of ``url`` to ``new_url``; without a stored page, ``new_url`` becomes pending.
-
-        Raises ``KeyError`` if ``url`` has no entry, and ``ValueError`` if
-        another page has the entry of ``new_url``.
+        What a person decided about an earlier failure still holds.
         """
         with self._changing() as entries:
-            entry = entries.pop(page_key(url))
-            if page_key(new_url) in entries:
-                raise ValueError(f"{new_url} already has an entry")
-            entries[page_key(new_url)] = (replace(entry, url=new_url) if entry.stored
-                                          else Entry(new_url, "pending", time=_now()))
-            return entries[page_key(new_url)]
+            key = page_key(url)
+            previous = entries.get(key) or Entry(url, "pending")
+            if previous.stored and all(path.exists() for path in self.files(previous)):
+                return previous
+            entries[key] = Entry(url, "failed", time=_now(), reason=reason, blocked=blocked,
+                                 attempts=previous.attempts + 1, review="" if previous.stored else previous.review)
+            return entries[key]
+
+    def add(self, url: str) -> Entry:
+        """List the page of ``url`` as one to capture, unless it has an entry; returns its entry."""
+        with self._changing() as entries:
+            return entries.setdefault(page_key(url), Entry(url, "pending", time=_now()))
+
+    def set_reviews(self, reviews: Mapping[str, str]) -> None:
+        """Record what a person decided about pages, by their URLs, or ``""`` to take that back.
+
+        Pages without an entry get one that is pending.
+        """
+        with self._changing() as entries:
+            for url, review in reviews.items():
+                entry = entries.get(page_key(url)) or Entry(url, "pending", time=_now())
+                if entry.review != review:
+                    entries[page_key(url)] = replace(entry, review=review)
 
     def remove(self, url: str) -> bool:
         """Delete the entry of ``url`` with its files; returns whether there was one."""
@@ -205,10 +203,11 @@ class CacheFileSys:
 
     # ------------------------------------------------------------------ internals
 
-    def _store(self, content_type: Literal["web", "pdf"], url: str, files: Dict[str, bytes],
-               final_url: Optional[str]) -> Entry:
+    def _store(self, content_type: Literal["web", "pdf"], url: str, files: Dict[str, bytes], final_url: Optional[str],
+               review: str) -> Entry:
         digest = hashlib.sha256(b"".join(hashlib.sha256(content).digest() for content in files.values()))
-        entry = Entry(url, content_type, file=digest.hexdigest()[:32], final_url=_redirect(url, final_url), time=_now())
+        entry = Entry(url, content_type, file=digest.hexdigest()[:32], final_url=_redirect(url, final_url), time=_now(),
+                      review=review)
         with self._changing() as entries:
             for extension, content in files.items():
                 _write(self._path(entry, extension), content)
@@ -316,7 +315,8 @@ def _to_jpeg(parts: Sequence[bytes]) -> bytes:
         images = [Image.open(io.BytesIO(part)).convert("RGBA") for part in parts]
     except (OSError, Image.DecompressionBombError) as exc:
         raise ValueError(f"The screenshot cannot be read: {exc}") from exc
-    picture = Image.new("RGB", (max(image.width for image in images), sum(image.height for image in images)), "white")
+    size = max(image.width for image in images), sum(image.height for image in images)
+    picture = Image.new("RGB", tuple(min(side, MAX_JPEG_SIDE) for side in size), "white")
     top = 0
     for image in images:
         picture.paste(image, (0, top), mask=image)

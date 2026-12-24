@@ -1,6 +1,10 @@
 """Which passages of an answer cite a page, in the ways in which answers cite pages."""
 from __future__ import annotations
 
+import time
+
+import pytest
+
 from mind2web2.citations import passages, read_answer
 from mind2web2.crawl import cited_pages
 from mind2web2.utils.url_tools import page_key
@@ -78,8 +82,33 @@ def test_an_answer_reads_without_its_markup():
     assert [number for number, line in lines.items() if line.reference] == [16, 17, 18, 19, 20, 21]
 
 
-def test_every_page_that_the_crawler_finds_is_cited_somewhere(tmp_path):
+@pytest.mark.parametrize("text, reads", [
+    ("See https://v.example.com/watch?v=ab__cd12 and __this__.", "See https://v.example.com/watch?v=ab__cd12 and this."),
+    ("[1] https://v.example.com/watch?v=ab__cd12", "[1] https://v.example.com/watch?v=ab__cd12"),
+    ("[a talk](https://v.example.com/watch?v=ab__cd12)", "a talk"),
+    ("Filter: https://s.example.com/?f[type]=1&f[year]=2", "Filter: https://s.example.com/?f[type]=1&f[year]=2"),
+    ("[https://a.example.com/old](https://b.example.com/new)", "https://a.example.com/old"),
+    ("[two numbers and a page: [1], https://a.example.com/x]", "[two numbers and a page: [1], https://a.example.com/x]"),
+    ("[an odd one] (https://a.example.com/x)", "[an odd one] (https://a.example.com/x)"),
+    ("the shop `https://shop.example.com/item/5`", "the shop https://shop.example.com/item/5"),
+    ("``` https://a.example.com/x ```", "https://a.example.com/x"),
+    ("[**`https`**](https://a.example.com/x) [``](https://b.example.com/y)", "https https://b.example.com/y"),
+    ("[![A picture](https://a.example.com/x.png)](https://a.example.com/x)", "A picture"),
+    ("| a | https://a.example.com/?q=x|y | b |", "a | https://a.example.com/?q=x|y | b"),
+    ("## The language C# ##", "The language C#"),
+    ("\\[1\\] and 2 \\* 3 \\_", "[1] and 2 * 3 _"),
+])
+def test_every_page_that_the_crawler_finds_is_cited_where_it_stands(tmp_path, text, reads):
+    [line] = read_answer(text)
+    assert line.text == reads
     (tmp_path / "agent" / "task").mkdir(parents=True)
-    (tmp_path / "agent" / "task" / "answer_1.md").write_text(ANSWER)
-    assert {page_key(spellings[0]) for spellings in cited_pages(tmp_path, "agent", "task")} == set(
-        passages(read_answer(ANSWER)))
+    (tmp_path / "agent" / "task" / "answer_1.md").write_text(text)
+    assert set(line.pages) == {page_key(spellings[0]) for spellings in cited_pages(tmp_path, "agent", "task")}
+
+
+@pytest.mark.parametrize("line", ["[a](" * 40_000, "[" * 80_000 + "]" * 80_000, "# a " + "# " * 80_000 + "b", "|" * 160_000,
+                                  "- " + " " * 160_000 + "x", "[a][b](c)`d`**" * 10_000, "[1, 2]" * 30_000])
+def test_a_long_line_takes_no_time(line):
+    start = time.monotonic()
+    read_answer(line)
+    assert time.monotonic() - start < 5

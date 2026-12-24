@@ -18,9 +18,11 @@ static/
 ## Rules
 
 - **All lasting state is in the tasks' caches.** The server changes it only through `AgentPages` (`review.py`), as `mind2web2 pages` does. `Desk` holds nothing but the capture window and its jobs, so a restart loses nothing.
-- **The page draws what the server tells, and assumes nothing.** A request that changes something has no answer; the change arrives through `/api/events`, like those of other programs. What is wrong with a page and whether it needs attention is decided in `review.py` alone.
+- **The page draws what the server tells, and assumes nothing.** The answer to a request says only whether it was carried out; the change arrives through `/api/events`, like those of other programs. What is wrong with a page and whether it needs attention is decided in `review.py` alone.
+- **What a person decides or stores is final.** So `accept` and `store` end a capture of the page that is under way, and the page sends decisions one after another, in the order in which they were made.
+- **Only a visible page listens to the server.** All open pages of the app share the browser's six connections to it, and each one that listens takes one of them.
 - **A page is named by its ID**, never by its URL.
-- **A file is named by its content**, so what `/files/` sends may be kept forever. What is made of a file (thumbnail, text, pages of a PDF) must depend on nothing else, or its address must say so.
+- **A file is named by its content**, so the browser may keep forever what `/files/` sends. Only the files of earlier versions are named by their URL (`_kept()`). What is made of a file (thumbnail, text, pages of a PDF) must depend on nothing else, or its address must say so.
 - **Other web pages must not reach the server.** They run in the same browser, and the agents under review wrote the answers. `LocalRequestGuard` checks `Host` and `Origin`; do not add CORS headers. The Content Security Policy admits only files of the app, so nothing is loaded from the internet. Texts are inserted as texts: do not use `dangerouslySetInnerHTML`. Addresses of pages go through `webUrl()`, which admits only http(s).
 - **Work that reads files or images runs in a thread**, one question at a time (`Desk.ask`).
 
