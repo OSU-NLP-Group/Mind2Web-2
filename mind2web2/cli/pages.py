@@ -18,16 +18,15 @@ from pathlib import Path
 from typing import Any, Iterable, List, Optional
 
 from patchright.async_api import Error as PlaywrightError
-from PIL import Image
 
 from . import _common
+from ..capture_files import read_files
 from ..capture_window import FAILED, LOADING, SKIPPED, STORED, WAITING, CaptureWindow, Job, WindowError
 from ..config import EvaluatorConfig
 from ..crawl import capture_page
 from ..pages import read_page
 from ..review import AgentPages, CapturedPage, PageNotFound
-from ..utils.page_info_retrieval import BatchBrowserManager, BrowserNotInstalled, Capture, html_to_markdown
-from ..utils.pdf import is_pdf
+from ..utils.page_info_retrieval import BatchBrowserManager, BrowserNotInstalled, Capture
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +85,8 @@ def register(subparsers) -> None:
 
     command = add("store", _store, "Store files as the content of a page.", "")
     command.add_argument("files", nargs="+", type=Path, metavar="file",
-                         help="A PDF; a page saved as .mhtml or .html, which is then rendered; or the text (.md, .txt, "
-                              "or .html) with one or more pictures of the page from top to bottom (.png, .jpg).")
+                         help="A PDF; a page saved as .mhtml or .html, which is then rendered; or pictures of the page "
+                              "from top to bottom (.png, .jpg), best with a file of its text (.md, .txt, or .html).")
 
     add("accept", _accept, "Keep pages as they are, although something seems wrong with them.", "+")
     add("flag", _flag, "Mark pages as wrong, so that they are captured again; they are used until then.", "+")
@@ -101,11 +100,7 @@ def register(subparsers) -> None:
 
 def run(args: argparse.Namespace) -> int:
     pages = AgentPages(args.agent, args.cache_dir, args.answers_dir)
-    if not (pages.cache_dir.is_dir() or pages.answers_dir.is_dir()):
-        known = sorted({d.name for root in (args.cache_dir, args.answers_dir) if root.is_dir()
-                        for d in root.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name != "logs"})
-        print(f"No agent {args.agent!r} under {args.answers_dir} or {args.cache_dir}. "
-              f"Agents: {', '.join(known) or 'none'}", file=sys.stderr)
+    if not _common.agent_exists(args):
         return 1
     try:
         for task_id in args.tasks or []:
@@ -229,8 +224,8 @@ async def _capture_in_window(chosen: List[CapturedPage], pages: AgentPages, pati
         if job.state in (WAITING, STORED, FAILED, SKIPPED):
             report(by_job[job], job.state, job.message)
 
-    for page in chosen:  # a page with which nothing seems wrong has to be put right by the person first
-        by_job[Job(page.task_id, page.url, by_hand=page.status in ("ready", "accepted", "flagged", "missing"))] = page
+    for page in chosen:
+        by_job[Job(page.task_id, page.url)] = page
     window = CaptureWindow(store, logger, changed, patience=patience)
     try:
         await window.add(by_job)
@@ -242,33 +237,8 @@ async def _capture_in_window(chosen: List[CapturedPage], pages: AgentPages, pati
 
 def _store(args: argparse.Namespace, pages: AgentPages) -> int:
     page = _one(pages.find(args.page, args.tasks))
-    capture = asyncio.run(_read_files(args.files))
+    capture = asyncio.run(read_files(args.files))
     return _print_pages([pages.store(page, capture, confirmed=True)], pages, args.json)
-
-
-async def _read_files(files: List[Path]) -> Capture:
-    """The capture that files from another browser hold."""
-    kinds = {file: file.suffix.lower() for file in files}
-    pictures = [file for file in files if kinds[file] in (".png", ".jpg", ".jpeg", ".webp")]
-    others = [file for file in files if file not in pictures]
-    if len(others) != 1:
-        raise ValueError("Give one PDF, one saved page (.mhtml or .html), or one text file with pictures of the page")
-    [file] = others
-    data = file.read_bytes()
-    if is_pdf(data):
-        return Capture(pdf=data)
-    if pictures:
-        text = data.decode("utf-8", errors="replace")
-        return Capture(text=html_to_markdown(text) if kinds[file] in (".html", ".htm") else text,
-                       screenshot=[picture.read_bytes() for picture in pictures])
-    if kinds[file] not in (".mhtml", ".mht", ".html", ".htm"):
-        raise ValueError(f"{file} is neither a PDF nor a saved page (.mhtml or .html); a text needs pictures of the page")
-    async with BatchBrowserManager(max_retries=1) as browser:
-        capture = await browser.capture(file.resolve().as_uri(), logger)
-    if not capture.ok:
-        raise ValueError(f"{file} shows no page: {capture.error}")
-    capture.final_url = None
-    return capture
 
 
 def _accept(args: argparse.Namespace, pages: AgentPages) -> int:

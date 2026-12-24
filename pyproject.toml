@@ -24,7 +24,7 @@ dependencies = [
     "validators>=0.35",
     "tqdm>=4.66",
     "python-dateutil>=2.9",    # imported by several eval scripts
-    # Cache Manager
+    # mind2web2 review
     "fastapi>=0.141",
     "uvicorn[standard]>=0.35",
     "python-multipart>=0.0.22",
@@ -47,6 +47,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["mind2web2*"]
+
+[tool.setuptools.package-data]
+"mind2web2.review_app" = ["static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

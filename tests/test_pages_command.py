@@ -144,10 +144,12 @@ def test_files_from_another_browser_can_be_stored(command, data, ids, tmp_path, 
     assert (data("show", B)["type"], data("show", B)["text"]) == ("web", "# What the page says")
     command("store", ids[C], str(page))
     assert data("show", C)["text"].strip() == "# What the saved page says"
-    for wrong in ([other], [text], [picture], [paper, text]):
+    for wrong in ([other], [text], [paper, text]):
         status, _ = command("store", ids[B], *map(str, wrong))
         assert status == 1
     assert data("show", B)["text"] == "# What the page says"
+    command("store", ids[B], str(picture))  # a page of which there is only a picture
+    assert (data("show", B)["type"], data("show", B)["text"]) == ("web", "")
 
 
 def test_pages_are_added_renamed_and_removed(command, data):

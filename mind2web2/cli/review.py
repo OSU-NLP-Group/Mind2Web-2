@@ -1,0 +1,38 @@
+"""``mind2web2 review``: check the captured pages of an agent in an app in the browser."""
+from __future__ import annotations
+
+import argparse
+import sys
+
+from . import _common
+
+
+def register(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "review", help="Check the captured pages in an app, and capture the ones that failed.",
+        description="Open an app in the browser that shows the pages an agent's answers cite as they were captured, "
+                    "those with a problem first, and that captures them again in a window of Google Chrome, where you "
+                    "can pass checks and log in. 'mind2web2 pages' does the same from the command line.")
+    _common.add_agent(parser)
+    _common.add_cache_dir(parser)
+    _common.add_answers_dir(parser)
+    parser.add_argument("--port", type=_common.positive_int, default=None,
+                        help="Port of the app (default: 8642, or another one if that is in use).")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Address to listen on (default: %(default)s). With 0.0.0.0, anyone who can reach this "
+                             "computer can read and change the cache.")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open the browser.")
+    parser.set_defaults(run=run)
+
+
+def run(args: argparse.Namespace) -> int:
+    from ..review_app.server import serve  # the web framework takes a while to import, and no other command needs it
+
+    if not _common.agent_exists(args):
+        return 1
+    try:
+        serve(args.cache_dir, args.answers_dir, args.agent, args.host, args.port, open_browser=not args.no_browser)
+    except OSError as exc:
+        print(f"The app cannot listen on {args.host}, port {args.port}: {exc}", file=sys.stderr)
+        return 1
+    return 0

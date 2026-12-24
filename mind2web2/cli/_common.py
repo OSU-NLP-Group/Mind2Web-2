@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
+from ..review import agent_names
 from ..submission import TaskInfo, load_task_list
 
 
@@ -31,6 +33,15 @@ def positive_seconds(text: str) -> float:
 
 def add_agent(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("agent", help="Agent name: the agent's directory name under the answers, cache, and results directories.")
+
+
+def agent_exists(args: argparse.Namespace) -> bool:
+    """Whether the agent has answers or a cache; if not, prints which agents there are."""
+    known = agent_names(args.cache_dir, args.answers_dir)
+    if args.agent not in known:
+        print(f"No agent {args.agent!r} under {args.answers_dir} or {args.cache_dir}. "
+              f"Agents: {', '.join(known) or 'none'}", file=sys.stderr)
+    return args.agent in known
 
 
 def add_answers_dir(parser: argparse.ArgumentParser) -> None:

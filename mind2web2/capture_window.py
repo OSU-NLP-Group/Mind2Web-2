@@ -26,6 +26,7 @@ from patchright.async_api import Error as PlaywrightError
 
 from .review import find_in_page
 from .utils.page_info_retrieval import INSTALL_BROWSER, WINDOW, Capture, Tab
+from .utils.url_tools import web_url
 
 PROFILE_VARIABLE = "MIND2WEB2_BROWSER_PROFILE"
 
@@ -211,7 +212,7 @@ class CaptureWindow:
         """What happens in the tab until the page can be captured."""
         tab = job.tab
         async with self._loading, asyncio.timeout(self._page_timeout):
-            failure = await tab.load(job.url, self._logger, navigation_timeout=30)
+            failure = await tab.load(web_url(job.url), self._logger, navigation_timeout=30)
         if failure is not None:
             return failure
         landed = tab.page.url

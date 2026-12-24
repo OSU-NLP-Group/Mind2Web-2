@@ -18,13 +18,13 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Literal, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, Hashable, Iterable, Iterator, List, Literal, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from .citations import Line, Passage, passages, read_answer
 from .crawl import cited_pages
 from .submission import list_answer_files
-from .utils.cache_filesys import CacheFileSys, Entry
+from .utils.cache_filesys import INDEX_FILE, CacheFileSys, Entry
 from .utils.page_info_retrieval import SHORT_PAGE_CHARS, Capture, detect_block
 from .utils.url_tools import page_key, web_url
 
@@ -76,6 +76,7 @@ _ERROR = _wording(
 _MISSING = _wording(
     r"404 (?:error|not found|- )", r"error 404", r"page (?:was |is |could )?not (?:be )?found",
     r"(?:page|link|url|listing|item) (?:you|that) .{0,60}(?:not|n.t) (?:be found|exist|available)",
+    r"(?:can.t|can ?not|couldn.t|could not|unable to) (?:seem to )?find (?:the|that|this|your) (?:page|link|listing|item|article|profile)",
     r"(?:page|listing|item|article|profile) (?:does not|doesn.t|no longer) exists?",
     r"(?:is|are) (?:no longer available|not available anymore)",
 )
@@ -136,9 +137,21 @@ class CapturedPage:
         return self.finding is not None and self.finding.needs_attention and not self.accepted
 
     @property
+    def looks_right(self) -> bool:
+        """Whether something is stored that only a person can find wrong, and so only they can tell what is better."""
+        return self.entry.stored and (self.finding is None or self.finding.kind in ("flagged", "missing"))
+
+    @property
     def status(self) -> str:
         """``accepted``, or the kind of the finding, or else ``ready``."""
         return "accepted" if self.accepted else self.finding.kind if self.finding else "ready"
+
+
+def agent_names(cache_dir: Path, answers_dir: Path) -> List[str]:
+    """The agents that have answers or a cache."""
+    return sorted({directory.name for root in (Path(cache_dir), Path(answers_dir)) if root.is_dir()
+                   for directory in root.iterdir()
+                   if directory.is_dir() and not directory.name.startswith(".") and directory.name != "logs"})
 
 
 class PageNotFound(LookupError):
@@ -146,7 +159,7 @@ class PageNotFound(LookupError):
 
 
 class _Answer(NamedTuple):
-    state: Tuple[int, int]  # tells whether the file has changed
+    state: Tuple[int, ...]  # tells whether the file has changed
     lines: List[Line]
     passages: Dict[str, List[Passage]]
 
@@ -170,7 +183,11 @@ class AgentPages:
         """The tasks that the agent has answers to, or a cache of."""
         found = {directory.name for root in (self.answers_dir, self.cache_dir) if root.is_dir()
                  for directory in root.iterdir() if directory.is_dir() and not directory.name.startswith(".")}
-        return sorted(task_id for task_id in found if self._runs(task_id) or self.cache(task_id).entries())
+        return sorted(task_id for task_id in found if self.runs(task_id) or self._has_entries(task_id))
+
+    def runs(self, task_id: str) -> List[int]:
+        """The runs of a task that have an answer."""
+        return [answer.run for answer in list_answer_files(self.answers_dir / task_id)]
 
     def cache(self, task_id: str) -> CacheFileSys:
         if task_id not in self._caches:
@@ -179,34 +196,58 @@ class AgentPages:
 
     def pages(self, task_id: str) -> List[CapturedPage]:
         """The pages of a task in the order in which its answers cite them, and then those that no answer cites."""
-        cache, runs = self.cache(task_id), self._runs(task_id)
-        entries = {page_key(entry.url): entry for entry in cache.entries()}
+        entries = {page_key(entry.url): entry for entry in self.cache(task_id).entries()}
         cited: Dict[str, List[int]] = {}
-        for run in runs:
-            for key in self._answer(task_id, run).passages:
+        for run in self.runs(task_id):
+            for key in dict.fromkeys(self.listed_as(task_id, key) for key in self._answer(task_id, run).passages):
                 cited.setdefault(key, []).append(run)
         spellings = {} if cited.keys() <= entries.keys() else {
             page_key(urls[0]): urls[0] for urls in cited_pages(self.answers_dir.parent, self.agent, task_id)}
         listed = []
         for key in [*cited, *(key for key in entries if key not in cited)]:
-            entry = entries.get(key)
-            if entry is None:
-                if cache.lookup(key) is not None:  # what was captured for a page that was redirected to this one
-                    continue
-                entry = Entry(spellings.get(key, key), "pending")
+            entry = entries.get(key) or Entry(spellings.get(key, key), "pending")
             page_id = hashlib.sha256(f"{task_id} {key}".encode()).hexdigest()[:8]
             listed.append(CapturedPage(page_id, task_id, entry, self._look_at(task_id, entry),
                                        tuple(cited.get(key, ()))))
         return listed
 
+    def listed_as(self, task_id: str, key: str) -> str:
+        """The key of the page that is listed for a cited one: its own, or that of a page that was redirected to it."""
+        cache = self.cache(task_id)
+        if cache.entry(key) is None and (entry := cache.lookup(key)) is not None:
+            return page_key(entry.url)
+        return key
+
+    def state(self, task_id: str) -> Hashable:
+        """Differs whenever the pages of a task, or its answers, may have changed."""
+        files = [self.cache_dir / task_id / INDEX_FILE,
+                 *(self._answer_file(task_id, run) for run in self.runs(task_id))]
+        return tuple((path.name, *_file_state(path)) for path in files)
+
     def find(self, reference: str, task_ids: Optional[Sequence[str]] = None) -> List[CapturedPage]:
         """The page with this ID, or the pages with this URL in any spelling, one per task that has it."""
         key = page_key(reference)
-        found = [page for task_id in (task_ids or self.task_ids()) for page in self.pages(task_id)
-                 if page.id == reference.lower() or page_key(page.url) == key]
+        pages = (page for task_id in task_ids for page in self.pages(task_id)) if task_ids else self.every_page()
+        found = [page for page in pages if page.id == reference.lower() or page_key(page.url) == key]
         if not found:
             raise PageNotFound(f"No page of {self.agent!r} has the ID or the URL {reference!r}")
         return found
+
+    def every_page(self) -> Iterator[CapturedPage]:
+        """The pages of all tasks but those whose cache cannot be read."""
+        for task_id in self.task_ids():
+            try:
+                yield from self.pages(task_id)
+            except ValueError:
+                continue
+
+    def by_ids(self, ids: Iterable[str]) -> List[CapturedPage]:
+        """The pages with these IDs."""
+        pages = {page.id: page for page in self.every_page()}
+        for page_id in ids:
+            if page_id not in pages:
+                raise PageNotFound(f"No page of {self.agent!r} has the ID {page_id!r}")
+        return [pages[page_id] for page_id in ids]
 
     def answer(self, task_id: str, run: int) -> List[Line]:
         """The lines of the answer of a run."""
@@ -215,7 +256,9 @@ class AgentPages:
     def passages(self, page: CapturedPage) -> Dict[int, List[Passage]]:
         """The passages that cite a page, by run."""
         key = page_key(page.url)
-        return {run: self._answer(page.task_id, run).passages[key] for run in page.cited_by}
+        return {run: sorted((passage for cited, found in self._answer(page.task_id, run).passages.items()
+                             if self.listed_as(page.task_id, cited) == key for passage in found),
+                            key=lambda passage: passage.line.number) for run in page.cited_by}
 
     # ------------------------------------------------------------------ changes
 
@@ -284,13 +327,18 @@ class AgentPages:
     def _again(self, page: CapturedPage) -> CapturedPage:
         return self.find(page.url, [page.task_id])[0]
 
-    def _runs(self, task_id: str) -> List[int]:
-        return [answer.run for answer in list_answer_files(self.answers_dir / task_id)]
+    def _has_entries(self, task_id: str) -> bool:
+        try:
+            return bool(self.cache(task_id).entries())
+        except ValueError:  # which whoever asks for the pages of the task learns
+            return True
+
+    def _answer_file(self, task_id: str, run: int) -> Path:
+        return self.answers_dir / task_id / f"answer_{run}.md"
 
     def _answer(self, task_id: str, run: int) -> _Answer:
-        path = self.answers_dir / task_id / f"answer_{run}.md"
-        stat = path.stat()
-        state = (stat.st_mtime_ns, stat.st_size)
+        path = self._answer_file(task_id, run)
+        state = _file_state(path)
         if path not in self._answers or self._answers[path].state != state:
             lines = read_answer(path.read_text(encoding="utf-8", errors="replace"))
             self._answers[path] = _Answer(state, lines, passages(lines))
@@ -315,3 +363,12 @@ class AgentPages:
             except OSError as exc:
                 return Finding("failed", f"What was captured cannot be read: {exc}")
         return self._findings[key]
+
+
+def _file_state(path: Path) -> Tuple[int, ...]:
+    """Tells whether a file has been changed or replaced; empty if there is none."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return ()
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
