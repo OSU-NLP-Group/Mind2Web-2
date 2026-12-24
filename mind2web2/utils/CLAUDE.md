@@ -12,9 +12,9 @@
 - A cache written in the earlier format (`index.json` with a content type per URL) is read as it is, and converted by the first change.
 
 ### page_info_retrieval.py — Browser Capture
-**`BatchBrowserManager`**: one Chromium browser (patchright) for concurrent captures. Its docstring says which failures are retried.
+**`BatchBrowserManager`**: captures pages concurrently in Chromium (patchright). Its docstring says which failures are retried. A page that a site refuses is tried in up to three kinds of browser (`_SharedBrowser`), since sites differ in what they refuse. Try a change to how a browser is started on pages of many sites, Reddit and sites behind Cloudflare among them: what one site wants, another may refuse.
 - `capture(url, logger)` → `Capture`: `pdf`, if the URL serves one, or else `text` (Markdown) and `screenshot` (PNG images of its parts, from top to bottom), and `final_url`, the URL after redirects. After a failure `error` says why, and `blocked` is true if the site refused the browser (`detect_block`).
-- The browser is the full Chromium with its own user agent, also without a window. Do not make it claim to be another one: sites compare what a browser says with how it behaves, and refuse those that do not match.
+- Every kind is the full Chromium with its own user agent, also without a window. Do not make it claim to be another browser: sites compare what a browser says with how it behaves, and refuse those that do not match.
 - `_Document` pauses each document that the page receives, to read its status and to take PDFs. So each URL is requested once, and a PDF is found however it is served.
 - What waits or scrolls is a loop in Python: timers do not run in a page that may not run scripts.
 - `_SCROLL_TO` and `_PAGE_HTML` are also in the Chrome extension (`cache_manager_web/extension/background.js`), and a test compares them.
