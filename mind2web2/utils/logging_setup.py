@@ -186,8 +186,10 @@ def cleanup_logger(logger: Logger) -> None:
 
 
 @contextmanager
-def logging_to(logger: Logger) -> Iterator[None]:
+def logging_to(logger: Optional[Logger]) -> Iterator[None]:
     """Inside this block, the package's module loggers write to ``logger`` instead of the run's log.
+
+    With ``None`` they write to the run's log, also during an answer's evaluation.
 
     This holds while :func:`configure_run_logging` is in effect, and also in
     the asyncio tasks created in the block and in the functions it runs with

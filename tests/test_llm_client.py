@@ -6,6 +6,9 @@ no request leaves the process.
 from __future__ import annotations
 
 import asyncio
+import selectors
+import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import httpx2  # the OpenAI SDK's HTTP library
@@ -17,6 +20,7 @@ from mind2web2.llm_client import (
     DEFAULT_JUDGE_MODEL, JudgeConfig, JudgeContentError, JudgeError, JudgeUsage, LLMClient, base_client,
 )
 from mind2web2.llm_client.prompt_cache import end_of_prefix
+from mind2web2.utils.logging_setup import cleanup_logger, close_run_logging, configure_run_logging, create_logger, logging_to
 
 REQUEST = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
 
@@ -99,13 +103,14 @@ def ask_at_once(client: LLMClient, count: int, messages: list[dict]) -> list:
 
 @pytest.fixture
 def waits(monkeypatch) -> list[float]:
-    """Replaces the waits between attempts, and lists them."""
+    """Lets the waits between attempts pass at once, and lists them."""
     waited: list[float] = []
 
     async def sleep(seconds):
         waited.append(seconds)
 
     monkeypatch.setattr(base_client.asyncio, "sleep", sleep)
+    monkeypatch.setattr(base_client, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + sum(waited)))
     return waited
 
 
@@ -227,6 +232,8 @@ def test_a_response_marked_not_retryable_is_not_retried(monkeypatch):
     status_error(openai.BadRequestError, 400),
     status_error(openai.AuthenticationError, 401),
     status_error(openai.RateLimitError, 429, code="insufficient_quota"),
+    status_error(openai.RateLimitError, 429, code="rate_limit_exceeded",
+                 message="Request too large for judge-x on tokens per min (TPM): Limit 30000, Requested 45000."),
 ])
 def test_permanent_errors_raise_judge_error_without_retrying(monkeypatch, error):
     completions = ScriptedCompletions(error)
@@ -250,7 +257,79 @@ def test_retry_after_is_honored(monkeypatch, waits):
         completion(content="pong"),
     )
     assert ask(make_client(completions, monkeypatch)) == "pong"
-    assert waits == [7.0, 2.5]  # the backoff alone would wait about a millisecond
+    assert waits == pytest.approx([7.0, 2.5], abs=0.1)  # the backoff alone would wait about a millisecond
+
+
+class LimitedServer:
+    """Accepts 1,000 tokens per second, saves up at most 10,000, and says how long a rejected request has to wait."""
+
+    def __init__(self) -> None:
+        self.free, self.last, self.rejected = 10_000.0, 0.0, 0
+
+    async def create(self, tokens: int, **_):
+        now = asyncio.get_running_loop().time()
+        self.free, self.last = min(10_000.0, self.free + (now - self.last) * 1000), now
+        await asyncio.sleep(0.1)
+        if tokens > self.free:
+            self.rejected += 1
+            wait = str(tokens - self.free)
+            raise status_error(openai.RateLimitError, 429, headers={"retry-after-ms": wait})
+        self.free -= tokens
+        await asyncio.sleep(2)
+        return completion(content="pong")
+
+
+class NoWaiting(selectors.DefaultSelector):
+    """Lets a loop's timers pass at once, on a clock of its own."""
+
+    now = 0.0
+
+    def select(self, timeout=None):
+        self.now += max(0.0, timeout or 0.0)
+        return []
+
+
+def test_a_large_request_gets_its_turn_among_small_ones_at_the_rate_limit(monkeypatch):
+    clock, server, took = NoWaiting(), LimitedServer(), {}
+    monkeypatch.setattr(base_client, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    client = make_client(server, monkeypatch, max_concurrent_requests=10)
+
+    async def send(number: int):
+        start = clock.now
+        await client.async_response(messages=MESSAGES, tokens=8000 if number == 20 else 1000)
+        took[number] = clock.now - start
+
+    async def main():
+        numbers = iter(range(300))
+
+        async def one_after_another():
+            for number in numbers:
+                await send(number)
+
+        await asyncio.gather(*(one_after_another() for _ in range(10)))
+
+    loop = asyncio.SelectorEventLoop(clock)
+    loop.time = lambda: clock.now
+    with closing(loop):
+        loop.run_until_complete(main())
+    assert len(took) == 300 and max(took.values()) < 30  # each request by itself takes 2.1 seconds
+    assert clock.now < 310  # 307,000 tokens, of which 10,000 were saved up, take 297 seconds
+
+
+def test_the_run_tells_once_that_the_rate_limit_slows_it_down(tmp_path, monkeypatch, waits):
+    limited = status_error(openai.RateLimitError, 429, headers={"retry-after": "1"}, message="Limit 1000000 per minute")
+    completions = ScriptedCompletions(limited, limited, completion(content="pong"))
+    client = make_client(completions, monkeypatch)
+    answer_logger, _ = create_logger("answer_1.md", str(tmp_path / "answer"), enable_console=False)
+    run_log = configure_run_logging(tmp_path / "run", "evaluate", console=False)
+    try:
+        with logging_to(answer_logger):
+            assert ask(client) == "pong"
+    finally:
+        close_run_logging()
+        cleanup_logger(answer_logger)
+    text = run_log.with_name(f"{run_log.name}.log").read_text(encoding="utf-8")
+    assert text.count("The rate limit of the judge slows this run down") == text.count("Limit 1000000 per minute") == 1
 
 
 def test_each_retry_is_limited_to_the_time_left_in_the_budget(monkeypatch, waits):
