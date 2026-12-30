@@ -31,6 +31,8 @@ SPACING_SECONDS = 0.25
 _REQUEST_ERRORS = (openai.OpenAIError, pydantic.ValidationError, json.JSONDecodeError)
 #: Error codes of HTTP 400 responses that reject a request because of its content.
 CONTENT_REJECTION_CODES = ("content_filter", "content_policy_violation", "context_length_exceeded", "invalid_prompt")
+#: In the message of the HTTP 400 response, without a code, for an output that was cut off within a structured answer.
+OUTPUT_LIMIT_MESSAGE = "output limit was reached"
 
 
 class LLMClient:
@@ -63,7 +65,9 @@ class LLMClient:
     that outlasts the retry budget, raises :class:`JudgeError`.  A rejection
     of the request's content raises its subclass :class:`JudgeContentError`: a
     response without the requested structured output (the error names the
-    judge's refusal, if it gave one), an output cut off at the token limit, a
+    judge's refusal, if it gave one), an output cut off at the token limit
+    (which the server reports as a finish reason, or as HTTP 400 with
+    :data:`OUTPUT_LIMIT_MESSAGE` if it cuts within a structured answer), a
     response stopped by the content filter, and HTTP 400 with one of
     :data:`CONTENT_REJECTION_CODES`.
 
@@ -320,7 +324,7 @@ def _failure(model: str, exc: BaseException) -> JudgeError:
     """The error for a request that failed for good with ``exc``, of the class its cause calls for."""
     rejected = (isinstance(exc, (openai.LengthFinishReasonError, openai.ContentFilterFinishReasonError))
                 or isinstance(exc, openai.APIStatusError) and exc.status_code == 400
-                and exc.code in CONTENT_REJECTION_CODES)
+                and (exc.code in CONTENT_REJECTION_CODES or OUTPUT_LIMIT_MESSAGE in str(exc)))
     return (JudgeContentError if rejected else JudgeError)(
         f"Request to {model} failed: {type(exc).__name__}: {exc}")
 

@@ -384,6 +384,9 @@ def test_a_refusal_raises_judge_content_error(monkeypatch):
 
 @pytest.mark.parametrize("error", [
     *(status_error(openai.BadRequestError, 400, code=code) for code in base_client.CONTENT_REJECTION_CODES),
+    # what the server answers if it cuts an output off within a structured answer
+    status_error(openai.BadRequestError, 400, message="Could not finish the message because max_tokens or model "
+                                                      "output limit was reached. Please try again with higher max_tokens."),
     openai.LengthFinishReasonError(completion=completion()),
     openai.ContentFilterFinishReasonError(),
 ])
