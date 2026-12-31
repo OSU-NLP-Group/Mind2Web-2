@@ -197,6 +197,20 @@ def test_files_that_are_not_named_by_their_content_are_not_kept_by_the_browser(t
         assert client.get(f"/files/agent/clubs/{name}/{what}").headers["cache-control"] == "no-cache"
 
 
+@pytest.mark.parametrize("url, what, method", [(A, "screenshot", "screenshot"), (A, "thumbnail", "screenshot"),
+                                               (C, "text", "text"), (D, "sizes", "pdf"), (D, "pages/0", "pdf")])
+def test_a_file_is_gone_once_its_page_has_been_stored_anew(client, cache, monkeypatch, url, what, method):
+    """Also for a request that was under way then: the app has asked for the picture that it showed until then."""
+    read, file = getattr(CacheFileSys, method), cache.entry(url).file
+
+    def read_what_was_stored_anew(self, entry):
+        cache.put_web(url, "Another capture", png())
+        return read(self, entry)
+
+    monkeypatch.setattr(CacheFileSys, method, read_what_was_stored_anew)
+    assert client.get(f"/files/agent/clubs/{file}/{what}").status_code == 404
+
+
 def test_the_browser_asks_whether_the_files_of_the_app_have_changed(client):
     for path in ("/", "/js/main.js", "/app.css"):
         response = client.get(path)
@@ -422,7 +436,7 @@ def in_browser(app, chromium):
                 page = await browser.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
-                page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
+                page.on("console", lambda message: errors.append(message.text) if is_error(message) else None)
                 await page.goto(f"{url}/{address}")
                 await page.locator("main").first.wait_for(state="attached")  # until which there is nothing that a key could do
                 async with asyncio.timeout(60):
@@ -431,6 +445,16 @@ def in_browser(app, chromium):
                 await browser.close()
         asyncio.run(main())
     return run
+
+
+def is_error(message) -> bool:
+    """Whether the page reports an error with a message of its console.
+
+    It is none that a file of a stored page is gone: a picture that was on its
+    way when the test stored the page anew.
+    """
+    gone = "/files/" in message.location["url"] and "status of 404" in message.text
+    return message.type == "error" and not gone
 
 
 @asynccontextmanager

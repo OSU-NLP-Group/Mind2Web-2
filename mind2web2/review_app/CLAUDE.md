@@ -24,6 +24,7 @@ static/
 - **Only a visible page listens to the server.** All open pages of the app share the browser's six connections to it, and each one that listens takes one of them.
 - **A page is named by its ID**, never by its URL.
 - **A file is named by its content**, so the browser may keep forever what `/files/` sends. Only the files of earlier versions are named by their URL (`_kept()`). What is made of a file (thumbnail, text, pages of a PDF) must depend on nothing else, or its address must say so.
+- **A file is gone once its page is stored anew**, also for a request that was under way then, such as the one for the picture that the app showed until then. `read()` answers it with 404, as for a name that never was. The tests do not count this as an error of the page (`is_error()`).
 - **Other web pages must not reach the server.** They run in the same browser, and the agents under review wrote the answers. `LocalRequestGuard` checks `Host` and `Origin`; do not add CORS headers. The Content Security Policy admits only files of the app, so nothing is loaded from the internet. Texts are inserted as texts: do not use `dangerouslySetInnerHTML`. Addresses of pages go through `webUrl()`, which admits only http(s).
 - **Work that reads files or images runs in a thread**, one question at a time (`Desk.ask`). Keep each question short: a decision waits for the ones before it.
 
