@@ -22,4 +22,5 @@ Most requests repeat most of their input, so the order of a prompt's parts decid
 - `await client.async_response(**request)`: a Pydantic `response_format` returns the parsed object, otherwise the message text; `count_token=True` returns `(answer, tokens)`.
 - Every request goes to the judge's model with the judge's parameters, whatever the caller passes, so a run never mixes judges.
 - Transient errors are retried until `retry_seconds` have passed; everything else raises `JudgeError` or `JudgeContentError` at once. The SDK's own retries are off.
+- While the server limits the rate, no request is sent, and then the oldest goes first (`_Line`). If each request waited for itself, small ones would use up the rate as it becomes free, and large ones would never fit in.
 - Eval scripts import `LLMClient` from this path, so the file keeps its name.

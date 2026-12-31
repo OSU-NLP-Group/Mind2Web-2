@@ -72,7 +72,9 @@ The scripts are read from `eval_scripts/`, which has those of the public dev set
 
 Some rubrics depend on the current date, for example if a task asks for events in the next two months. So evaluate the answers soon after you have collected them, or set `MIND2WEB2_EVAL_DATE=YYYY-MM-DD` to the date on which your agent answered. The scripts take it as today's date, except those of the dataset's release `2025_10_23`, which do not read it.
 
-`--max-answers`, `--max-llm-requests`, and `--max-pages` limit how much happens at once. Lower them if you reach the rate limits of your OpenAI account.
+`--max-answers`, `--max-llm-requests`, and `--max-pages` limit how much happens at once.
+
+If the run reaches the rate limit of your OpenAI account, it says so once and goes on as fast as the limit allows. No request fails because of it, and the scores are the same. Only a single request that is larger than the limit of tokens per minute cannot be sent: its answer is left without a score, and the reason names the limit.
 
 ### Answers without a score
 

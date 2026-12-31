@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from typing import Any
 import openai
 import pydantic
 
+from ..utils.logging_setup import logging_to
 from .judge import JudgeConfig, JudgeContentError, JudgeError, JudgeUsage
 from .prompt_cache import PrefixGate, prefix_keys, with_cache_fields, without_cache_fields
 
@@ -23,10 +25,14 @@ DEFAULT_RETRY_SECONDS = 900.0
 DEFAULT_TIMEOUT_SECONDS = 600.0
 MAX_RETRY_DELAY_SECONDS = 120.0
 MIN_ATTEMPT_SECONDS = 1.0
+#: The time between two requests that a rate limit held back: enough for the server to reject the first one.
+SPACING_SECONDS = 0.25
 
 _REQUEST_ERRORS = (openai.OpenAIError, pydantic.ValidationError, json.JSONDecodeError)
 #: Error codes of HTTP 400 responses that reject a request because of its content.
 CONTENT_REJECTION_CODES = ("content_filter", "content_policy_violation", "context_length_exceeded", "invalid_prompt")
+#: In the message of the HTTP 400 response, without a code, for an output that was cut off within a structured answer.
+OUTPUT_LIMIT_MESSAGE = "output limit was reached"
 
 
 class LLMClient:
@@ -53,11 +59,15 @@ class LLMClient:
     are the failures the OpenAI SDK itself retries: connection errors and
     timeouts, and HTTP 408, 409, 429, and 5xx responses, unless the response's
     ``x-should-retry`` header says otherwise; exhausted quota (HTTP 429 with
-    code ``insufficient_quota``) is not retried.  A failure that is not retried,
-    or that outlasts the retry budget, raises :class:`JudgeError`.  A rejection
+    code ``insufficient_quota``) and a request that is larger than the rate limit
+    are not retried.  While the server limits the rate (HTTP 429), all requests
+    wait, and then the oldest is sent first.  A failure that is not retried, or
+    that outlasts the retry budget, raises :class:`JudgeError`.  A rejection
     of the request's content raises its subclass :class:`JudgeContentError`: a
     response without the requested structured output (the error names the
-    judge's refusal, if it gave one), an output cut off at the token limit, a
+    judge's refusal, if it gave one), an output cut off at the token limit
+    (which the server reports as a finish reason, or as HTTP 400 with
+    :data:`OUTPUT_LIMIT_MESSAGE` if it cuts within a structured answer), a
     response stopped by the content filter, and HTTP 400 with one of
     :data:`CONTENT_REJECTION_CODES`.
 
@@ -98,8 +108,10 @@ class LLMClient:
         self.client = _sdk_client(provider, base_url)
         self._slots = asyncio.Semaphore(max_concurrent_requests)
         self._prefixes = PrefixGate()
+        self._line = _Line()
         self._accepts_cache_fields = True  # until the server rejects them
         self._unreachable = False  # a request spent its whole retry budget unable to connect
+        self._rate_limited = False  # the server has rejected a request because of the rate limit
 
     async def async_response(self, count_token: bool = False, **kwargs: Any) -> Any:
         """Send one request, given as Chat Completions parameters, and return its answer.
@@ -129,6 +141,8 @@ class LLMClient:
         completions = self.client.chat.completions
         call = completions.parse if structured else completions.create
         budget = _RetryBudget(self.retry_seconds, self.retry_initial_delay)
+        number = self._line.join()
+        await self._line.turn(number)
         timeout = self.timeout
         while True:
             try:
@@ -148,8 +162,23 @@ class LLMClient:
                     raise _failure(self.judge.model, exc) from exc
                 logger.warning("Retrying request to %s in %.1fs after %s: %s",
                                self.judge.model, wait, type(exc).__name__, exc)
-                await asyncio.sleep(wait)
+                if isinstance(exc, openai.RateLimitError):
+                    self._line.hold(wait)
+                    self._tell_of_rate_limit(exc)
+                else:
+                    await asyncio.sleep(wait)
+                await self._line.turn(number)
                 timeout = budget.attempt_timeout(self.timeout)
+                if timeout is None:
+                    raise _failure(self.judge.model, exc) from exc
+
+    def _tell_of_rate_limit(self, exc: openai.RateLimitError) -> None:
+        """Say once in the run's log, not only in those of the answers, why the run takes longer."""
+        if not self._rate_limited:
+            self._rate_limited = True
+            with logging_to(None):
+                logger.warning("The rate limit of the judge slows this run down. Its requests wait and are sent again: "
+                               "%s", exc)
 
     def _next_wait(self, budget: _RetryBudget, exc: BaseException) -> float | None:
         """Seconds to wait before retrying after ``exc``, or ``None`` to give up.
@@ -166,6 +195,39 @@ class LLMClient:
             logger.error("The server could not be reached for the whole retry budget; later requests that "
                          "cannot connect fail without retrying until a request succeeds")
         return wait
+
+
+class _Line:
+    """Holds the requests back while the server limits their rate, and then lets the oldest go first.
+
+    A server that rejects a request says how long it takes until this request
+    fits into the limit.  Until then no other request may be sent either: small
+    ones would use up the rate as soon as it becomes free, and a large one would
+    be rejected until its retry budget ran out.
+    """
+
+    def __init__(self) -> None:
+        self._numbers = itertools.count()
+        self._waiting: set[int] = set()
+        self._until = 0.0
+
+    def join(self) -> int:
+        """The place of a new request in the line."""
+        return next(self._numbers)
+
+    def hold(self, seconds: float) -> None:
+        """Send nothing for ``seconds``."""
+        self._until = max(self._until, time.monotonic() + seconds)
+
+    async def turn(self, number: int) -> None:
+        """Wait until the request with this place in the line may be sent."""
+        self._waiting.add(number)
+        try:
+            while (wait := self._until - time.monotonic()) > 0:
+                ahead = sum(other < number for other in self._waiting)
+                await asyncio.sleep(wait + ahead * SPACING_SECONDS)
+        finally:
+            self._waiting.remove(number)
 
 
 class _RetryBudget:
@@ -190,9 +252,10 @@ class _RetryBudget:
         self.delay = min(self.delay * 2, MAX_RETRY_DELAY_SECONDS)
         return wait
 
-    def attempt_timeout(self, timeout: float) -> float:
-        """The timeout of a retry: ``timeout``, cut to the time left in the budget."""
-        return max(MIN_ATTEMPT_SECONDS, min(timeout, self.deadline - time.monotonic()))
+    def attempt_timeout(self, timeout: float) -> float | None:
+        """The timeout of a retry: ``timeout``, cut to the time left in the budget, or ``None`` if too little is left."""
+        left = self.deadline - time.monotonic()
+        return min(timeout, left) if left >= MIN_ATTEMPT_SECONDS else None
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -201,11 +264,12 @@ def _is_transient(exc: BaseException) -> bool:
     Connection errors and timeouts always may.  For an HTTP error response,
     an ``x-should-retry`` header of ``true`` or ``false`` decides; without it,
     408, 409, 429, and 5xx responses may.  Exhausted quota (a 429 with code
-    ``insufficient_quota``) and every other failure may not.
+    ``insufficient_quota``), a request that is larger than the rate limit (a 429
+    that only its message tells from the others), and every other failure may not.
     """
     if isinstance(exc, openai.APIConnectionError):  # includes APITimeoutError
         return True
-    if not isinstance(exc, openai.APIStatusError) or exc.code == "insufficient_quota":
+    if not isinstance(exc, openai.APIStatusError) or exc.code == "insufficient_quota" or "Request too large" in str(exc):
         return False
     should_retry = exc.response.headers.get("x-should-retry")
     if should_retry in ("true", "false"):
@@ -260,7 +324,7 @@ def _failure(model: str, exc: BaseException) -> JudgeError:
     """The error for a request that failed for good with ``exc``, of the class its cause calls for."""
     rejected = (isinstance(exc, (openai.LengthFinishReasonError, openai.ContentFilterFinishReasonError))
                 or isinstance(exc, openai.APIStatusError) and exc.status_code == 400
-                and exc.code in CONTENT_REJECTION_CODES)
+                and (exc.code in CONTENT_REJECTION_CODES or OUTPUT_LIMIT_MESSAGE in str(exc)))
     return (JudgeContentError if rejected else JudgeError)(
         f"Request to {model} failed: {type(exc).__name__}: {exc}")
 
