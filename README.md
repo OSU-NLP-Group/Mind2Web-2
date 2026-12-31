@@ -138,7 +138,7 @@ The command prints the [metrics](docs/evaluation.md#metrics) of the paper and sa
 
 If the evaluation of some answers fails, for example because the judge cannot be reached, run the command again. It evaluates only what is missing.
 
-We estimate that the judge costs $0.10 to $0.30 per answer, so $40 to $110 for three runs on the test set ([details](docs/evaluation.md#cost)).
+We estimate that the judge costs $0.10 to $0.30 per answer, so $40 to $110 for three runs on the test set. In a measurement on the dev set, an answer cost $0.18 on average ([details](docs/evaluation.md#cost)). How long a run takes depends on your OpenAI account's limit of tokens per minute: about four hours for three runs on the test set at 1 million ([details](docs/evaluation.md#tasks-and-eval-scripts)).
 
 ## 📥 Submission Guideline
 
