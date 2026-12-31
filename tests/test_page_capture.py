@@ -361,6 +361,7 @@ class FakeBrowser:
         return self.contexts[-1]
 
     async def close(self):
+        self.open_contexts_at_its_end = sum(not context.closed for context in self.contexts)
         self.connected = False
 
 
@@ -391,6 +392,24 @@ def test_closing_the_context_does_not_count_against_the_page_timeout(launched):
 
     assert capture_with(capture_in, page_timeout=0.5).ok
     assert [context.closed for context in launched[0].contexts] == [True]
+
+
+def test_a_browser_ends_only_when_an_interrupted_capture_has_closed_its_page(launched):
+    """What interrupts a crawl stops the browser at once: ``asyncio.gather()`` does not wait for the tasks that it cancels."""
+    async def never_ends(context, url, logger):
+        await asyncio.sleep(60)
+
+    async def interrupt() -> None:
+        manager = BatchBrowserManager(max_retries=1)
+        manager._capture_in = never_ends
+        capture = asyncio.create_task(manager.capture("https://example.com", LOGGER))
+        while not (launched and launched[0].contexts):
+            await asyncio.sleep(0.01)
+        capture.cancel()
+        await manager.stop()
+
+    asyncio.run(interrupt())
+    assert launched[0].open_contexts_at_its_end == 0
 
 
 def test_an_attempt_the_browser_disconnected_during_is_repeated_once_without_counting(launched):

@@ -23,6 +23,7 @@
 - `Tab` is one page while it is captured. The crawler and the window for people (`capture_window.py`) both capture with it, so that a page is stored the same way by either.
 - `Tab.watch_input()` notices what a person does in a page, through a function that the page's own scripts cannot see. The browser reports a click before the document to which it leads. Do not ask the page instead: `page.evaluate()` gets no answer while the next document is on its way.
 - A tab that crashes gives no answer any more, not even an error, so `Tab` closes it at once.
+- `stop()` closes a browser only when no capture has one of its slots any more (`_SharedBrowser.slot()`). After an interruption, the cancelled captures still close their pages while their caller already stops the browser, and a browser that is asked to close meanwhile sometimes does not close until the time for it is up.
 
 ### pdf.py — PDF Files
 `is_pdf(data)`, `pdf_is_readable(source)`, and `pdf_pages(data, width)`: the text of each page (up to 1000), with an image of it (up to 50). `pdf_sizes()` and `pdf_page_image()` give the sizes and a single page, for the app. All of them are synchronous, so run them in a worker thread. PDFium must not run in two threads at once, so every call holds a lock.
