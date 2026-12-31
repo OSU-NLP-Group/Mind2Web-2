@@ -46,6 +46,13 @@ LOAD_SECONDS = 10
 """How long a page whose HTML has been read may take to load the rest, such as images and advertisements."""
 TEXT_SECONDS = 5
 """How long a page that shows hardly any text may take to show more."""
+FETCH_SECONDS = 5
+"""How long a page that has loaded may take to fetch what it shows, as web apps do."""
+QUIET_SECONDS = 0.5
+"""For how long a page must have fetched nothing before it counts as complete."""
+FETCHES = frozenset({"Document", "Stylesheet", "Script", "XHR", "Fetch"})
+"""The kinds of request by which a page gets what it shows.  The others may stay open as long as the page does:
+media, event streams, sockets."""
 IMAGE_SECONDS = 3
 """How long the images of a page may take to appear after it has been scrolled through."""
 
@@ -421,6 +428,8 @@ class Tab:
         self._received: Dict[str, Document] = {}
         self._pdfs: Dict[str, bytes] = {}  # those that the browser's viewer got, by the document's ID
         self._status: Optional[int] = None  # of the last document received
+        self._fetching: Set[str] = set()  # the requests under way by which the page gets what it shows
+        self._fetched = time.monotonic()  # when the last of them ended
         self._opening = False  # whether the next document is the one that load() asks for
         self._announced = ""  # why the page itself asks for the next document, if it does
         self.has_crashed = False
@@ -476,7 +485,11 @@ class Tab:
         return None
 
     async def settle(self) -> None:
-        """Wait until the page has loaded, passed a bot check that needs no person, and shows text."""
+        """Wait until the page has loaded, passed a bot check that needs no person, and shows text and what it fetches.
+
+        A web app shows its frame at once, which has text, and what it is about
+        only when its own requests have been answered.
+        """
         page = self.page
         await _wait_for_load(page, LOAD_SECONDS)
         passed = f"() => !/{_JS_CHALLENGE_TITLE.pattern}/i.test(document.title)"
@@ -484,6 +497,9 @@ class Tab:
             await _wait_until(page, passed, CHALLENGE_SECONDS)
             await _wait_for_load(page, CHALLENGE_SECONDS)
         await _wait_until(page, _HAS_TEXT, TEXT_SECONDS)
+        end = time.monotonic() + FETCH_SECONDS
+        while (self._fetching or time.monotonic() - self._fetched < QUIET_SECONDS) and time.monotonic() < end:
+            await asyncio.sleep(0.1)
 
     async def read(self, judge: bool = True) -> Capture:
         """Capture what the page shows now; without ``judge``, also what reads like a refusal or an error page."""
@@ -580,6 +596,20 @@ class Tab:
             except PlaywrightError:  # the page has gone on to another document, or is closed
                 pass
 
+        def fetching(event: dict) -> None:
+            # A script from a blob: or data: URL, as workers are started with, is never reported as finished
+            if (event.get("frameId") == frame and event.get("type") in FETCHES
+                    and event["request"]["url"].startswith("http")):
+                self._fetching.add(event["requestId"])
+
+        def fetched(event: dict) -> None:
+            self._fetching.discard(event["requestId"])
+            self._fetched = time.monotonic()
+
+        self._cdp.on("Network.requestWillBeSent", fetching)
+        self._cdp.on("Network.loadingFinished", fetched)
+        self._cdp.on("Network.loadingFailed", fetched)
+        await self._cdp.send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})  # keeps no bodies
         self._cdp.on("Page.frameRequestedNavigation", announced)
         await self._cdp.send("Page.enable")
         self._cdp.on("Fetch.requestPaused", paused)
