@@ -314,27 +314,38 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
             raise HTTPException(404, "Nothing is stored under this name")
         return await desk.ask(agent, find)
 
+    async def read(what: Callable[[], T]) -> T:
+        """What ``what`` reads of a stored page, in a thread.
+
+        The page's files are gone if it has been stored anew meanwhile.  The
+        app has such requests under way, for the picture that it showed until then.
+        """
+        try:
+            return await asyncio.to_thread(what)
+        except FileNotFoundError:
+            raise HTTPException(404, "Nothing is stored under this name") from None
+
     @app.get("/files/{agent}/{task}/{file}/thumbnail")
     async def thumbnail(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file)
         async with drawing:
-            data = await asyncio.to_thread(lambda: _jpeg(top_of_page(cache, entry, *THUMBNAIL), quality=75))
+            data = await read(lambda: _jpeg(top_of_page(cache, entry, *THUMBNAIL), quality=75))
         return Response(data, media_type="image/jpeg", headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/screenshot")
     async def screenshot(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file, "web")
-        return Response(await asyncio.to_thread(cache.screenshot, entry), media_type="image/jpeg", headers=_kept(entry))
+        return Response(await read(lambda: cache.screenshot(entry)), media_type="image/jpeg", headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/text")
     async def text(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file)
-        return JSONResponse(await asyncio.to_thread(_text, cache, entry, desk.config.max_text_bytes), headers=_kept(entry))
+        return JSONResponse(await read(lambda: _text(cache, entry, desk.config.max_text_bytes)), headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/sizes")
     async def sizes(agent: str, task: str, file: str):
         cache, entry = await stored(agent, task, file, "pdf")
-        return JSONResponse(await asyncio.to_thread(lambda: pdf_sizes(cache.pdf(entry))), headers=_kept(entry))
+        return JSONResponse(await read(lambda: pdf_sizes(cache.pdf(entry))), headers=_kept(entry))
 
     @app.get("/files/{agent}/{task}/{file}/pages/{number}")
     async def pdf_page(agent: str, task: str, file: str, number: int):
@@ -346,7 +357,7 @@ def create_app(cache_dir: Path, answers_dir: Path, start: str = "", allowed_host
                 raise HTTPException(404, "The PDF has no such page")
             return _jpeg(pdf_page_image(data, number, desk.config.image_max_width), quality=80)
         async with drawing:
-            return Response(await asyncio.to_thread(draw), media_type="image/jpeg", headers=_kept(entry))
+            return Response(await read(draw), media_type="image/jpeg", headers=_kept(entry))
 
     # ---- what the person decides
 
