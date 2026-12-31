@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from typing import Optional, List, Dict, Any
 
 from pydantic import BaseModel, Field
@@ -44,6 +45,13 @@ class AuthorsInfo(BaseModel):
     """Data model for extracted authors information."""
     authors: Optional[List[AuthorInfo]] = Field(default_factory=list,
                                                 description="List of authors with their profile info")
+
+
+def github_account(profile_url: Optional[str]) -> Optional[str]:
+    """The account that the URL of a GitHub profile names, such as ``octocat`` in ``https://github.com/octocat``."""
+    match = re.fullmatch(r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9-]+)/?(?:[?#].*)?",
+                         (profile_url or "").strip(), re.IGNORECASE)
+    return match.group(1) if match else None
 
 
 def prompt_extract_commit_info() -> str:
@@ -326,12 +334,16 @@ async def verify_single_author(
         critical=True,  # Critical - must be actually associated with the commit
     )
 
-    provenance_claim = f"The page shows that '{author.name or 'N/A'}' is a contributor, co-author, or author of the commit {commit_info.commit_id}"
+    # A commit page lists its authors by their accounts, and shows a name only where the commit message has one.
+    # That the account is this person's is what the profile check above verifies
+    account = github_account(author.profile_url)
+    known_as = f", whose GitHub account is '{account}'," if account else ""
+    provenance_claim = f"The page shows that '{author.name or 'N/A'}'{known_as} is a contributor, co-author, or author of the commit {commit_info.commit_id}"
     await evaluator.verify(
         claim=provenance_claim,
         node=author_provenance_node,
         sources=commit_info.source_urls,
-        additional_instruction="Verify that this specific person is listed as a contributor, co-author, or commit author on the commit page. Look for author attributions, 'Co-authored-by' tags, or contributor listings that include this person's name."
+        additional_instruction="Verify that this specific person is listed as a contributor, co-author, or commit author on the commit page. Look for author attributions, 'Co-authored-by' tags, or contributor listings that include this person's name or the name of their GitHub account. The page may list a person by the account alone: that is enough."
     )
 
 
