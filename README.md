@@ -100,7 +100,7 @@ export GOOGLE_MAPS_API_KEY="YOUR_GOOGLE_MAPS_API_KEY"
 
 The judge uses the OpenAI key. [Azure OpenAI and OpenAI-compatible servers](docs/evaluation.md#choosing-the-judge) work as well.
 
-Only 11 tasks need the Google Maps key, 2 of them in the dev set. They check distances, travel times, or addresses. Enable the Routes API and the Geocoding API in the key's Google Cloud project.
+Only 11 tasks need the Google Maps key, 2 of them in the dev set. They check distances, travel times, or addresses. Without the key, their answers get no score, and cost nothing. Enable the Routes API and the Geocoding API in the key's Google Cloud project.
 
 ### 3. Cache the Cited Webpages
 

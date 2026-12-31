@@ -12,8 +12,9 @@ from typing import Dict, List, Mapping, Union, Optional
 from tqdm import tqdm
 
 from . import results
+from .api_tools import tool_googlemap
 from .config import EvaluatorConfig
-from .harness import noted_failures
+from .harness import HarnessError, noted_failures
 from .llm_client.judge import DEFAULT_JUDGE_MODEL, JudgeError
 from .pages import browser_for_run
 from .submission import answer_run, list_answer_files, metadata_path
@@ -76,6 +77,21 @@ def resolve_scripts_dir(root: Union[str, Path], version: Optional[str] = None) -
 # --------------------------------------------------------------------------- #
 # Single‑answer evaluation                                                    #
 # --------------------------------------------------------------------------- #
+
+
+def needs_google_maps(script_path: Union[str, Path]) -> bool:
+    """Whether an eval script asks Google Maps, which answers only with a key (``GOOGLE_MAPS_API_KEY``)."""
+    return "GoogleMapsTool" in Path(script_path).read_text(encoding="utf-8")
+
+
+async def _without_google_maps(**_) -> Dict:
+    """Stands for an eval script that needs Google Maps while there is no key for it.
+
+    The script itself fails only when it asks Google Maps: after judge requests
+    that are wasted then, and not at all for an answer in which it finds no
+    address.  So no answer of its task is scored, and none costs anything.
+    """
+    raise HarnessError(tool_googlemap.NO_KEY)
 
 
 async def _eval_one_answer(
@@ -291,6 +307,8 @@ async def evaluate_task(
 
     try:
         eval_fn = load_eval_script(script_path)
+        if needs_google_maps(script_path) and not tool_googlemap.key():
+            eval_fn = _without_google_maps
         script_sha256 = hashlib.sha256(Path(script_path).read_bytes()).hexdigest()
         cache = CacheFileSys(Path(cache_dir) / agent_name / task_id)
     except Exception as exc:

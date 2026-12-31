@@ -221,7 +221,10 @@ class _SharedBrowser:
         self.headless = headless
         self.isolate_sites = isolate_sites
         self.set_per_page = set_per_page
-        self.slots = asyncio.Semaphore(min(max_pages, MAX_ISOLATED_PAGES) if isolate_sites else max_pages)
+        self._slots = asyncio.Semaphore(min(max_pages, MAX_ISOLATED_PAGES) if isolate_sites else max_pages)
+        self._capturing = 0
+        self._unused = asyncio.Event()  # set while no capture has a slot
+        self._unused.set()
         self.context_options: Dict[str, Any] = {"viewport": WINDOW, "ignore_https_errors": True}
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
@@ -265,7 +268,28 @@ class _SharedBrowser:
         await browser.close()
         return await launch("--accept-lang=en-US,en", f"--user-agent={user_agent}", *args)
 
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        """The turn of one capture: the browser shows only so many pages at once."""
+        async with self._slots:
+            self._capturing += 1
+            self._unused.clear()
+            try:
+                yield
+            finally:
+                self._capturing -= 1
+                if not self._capturing:
+                    self._unused.set()
+
     async def stop(self) -> None:
+        """Close the browser, once the captures in it have ended."""
+        # A capture that is cancelled closes its pages before it ends, and what waited for it may be here earlier:
+        # asyncio.gather() goes on as soon as the first of its tasks is cancelled.  A browser that is asked to
+        # close while its pages are being closed sometimes does not close at all.
+        try:
+            await asyncio.wait_for(self._unused.wait(), 10)  # as long as a capture gets to close its pages
+        except TimeoutError:
+            pass
         async with self._lock:
             await self._close()
 
@@ -344,7 +368,7 @@ class BatchBrowserManager:
         return capture
 
     async def _capture_with(self, browser: _SharedBrowser, url: str, logger: Logger) -> Capture:
-        async with browser.slots:
+        async with browser.slot():
             logger.info(f"Capturing {url}")
             failure = Capture(error="not attempted")
             attempt, repeated = 1, False

@@ -46,4 +46,8 @@ def main(argv: list[str] | None = None) -> int:
             # most of them, and no encoding has the halves of characters that some PDFs yield
             stream.reconfigure(encoding=None if stream.isatty() else "utf-8", errors="replace")
     args = build_parser().parse_args(argv)
-    return args.run(args)
+    try:
+        return args.run(args)
+    except KeyboardInterrupt:  # Ctrl+C
+        print("\nInterrupted. What is finished is kept: run the command again to go on.", file=sys.stderr)
+        return 130

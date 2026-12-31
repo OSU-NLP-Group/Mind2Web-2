@@ -40,12 +40,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import os
 import sys
 from pathlib import Path
 
 from . import _common
-from ..eval_runner import DEFAULT_MAX_CONCURRENT_ANSWERS, ScriptsNotFound, evaluate_tasks, resolve_scripts_dir
+from ..api_tools import tool_googlemap
+from ..eval_runner import (DEFAULT_MAX_CONCURRENT_ANSWERS, ScriptsNotFound, evaluate_tasks, needs_google_maps,
+                           resolve_scripts_dir)
 from ..llm_client import DEFAULT_JUDGE_MODEL, JudgeConfig, LLMClient
 from ..llm_client.base_client import DEFAULT_MAX_CONCURRENT_REQUESTS
 from ..metrics import collect_records, compute_metrics, format_report, save_metrics
@@ -164,9 +165,8 @@ def run(args: argparse.Namespace) -> int:
                   f"pass --task-list or --task to evaluate a given set of tasks.")
         if unanswered:
             print(f"Skipping {unanswered} tasks that have no answer_<k>.md files.")
-        if not os.environ.get("GOOGLE_MAPS_API_KEY"):
-            need_maps = [task_id for task_id, script in scripts.items()
-                         if "GoogleMapsTool" in script.read_text(encoding="utf-8")]
+        if not tool_googlemap.key():
+            need_maps = [task_id for task_id, script in scripts.items() if needs_google_maps(script)]
             if need_maps:
                 print(f"GOOGLE_MAPS_API_KEY is not set, so the answers of {len(need_maps)} tasks that need Google "
                       f"Maps will not be scored: {', '.join(need_maps)}")
