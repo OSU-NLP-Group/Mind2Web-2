@@ -50,3 +50,13 @@ The scripts import the package under the names and paths that existed when they 
 - A field that is `None` or an empty string, or a list that is shorter or longer than asked for, makes the script fail.
 - The script needs a page itself, such as a ranking to compare with, and the answer loses points if this page cannot be loaded. Raise an error instead, which says that the answer cannot be scored. It then stays unscored.
 - Independent items are checked one after the other, which makes the evaluation slow. Check them at the same time with `asyncio.gather()`, and create the node of each item before its first `await`, so that the order of the nodes stays the same.
+
+A constructed answer and a simulated judge do not show everything. Run a script also with the real judge on the answer of a real agent, and read why each point was lost (the report shows the judge's reason for every failed check). In such runs, about four of ten scripts lowered the score of a right answer, for these reasons:
+
+- An instruction asks the page for more than a person would. The judge reads it literally: told that an author "should have published at least one book", it fails a page that calls the person an author but names no book. Say what on the page counts as evidence.
+- The page words a fact in another way than the claim does: it has a "last updated" date where the claim says "released", or calls somebody a "member" where the claim says "employee". Name the page's wording in `additional_instruction`.
+- A phrase of the task has two readings, such as "last year": the last calendar year, or the last twelve months. Accept both.
+- The website has changed since the script was written, and shows what the script looks for under another heading.
+- An expected value in the script's own table is wrong. Check a doubtful one against the sources that a right answer cites.
+
+What holds for every task belongs in the judge's rules, `Extractor.ANSWER_RULES` and `Verifier.PAGE_RULES` in `mind2web2/eval_toolkit.py`, not in each script. They already say that an item which an answer only mentions in passing is not one of its items, that a source given for several items at once is a source of each, and that a place is the same place with or without its region or country.
