@@ -41,7 +41,7 @@ from .utils.url_tools import page_key, web_url
 PROFILE_VARIABLE = "MIND2WEB2_BROWSER_PROFILE"
 
 MAX_LOADING = 4
-"""How many pages may load at once."""
+"""How many pages may load at once, each of another site."""
 MAX_TABS = 8
 """How many tabs may be open at once, those that wait for a person included."""
 LOOK_EVERY = 0.5
@@ -226,6 +226,7 @@ class CaptureWindow:
         self._loading = asyncio.Semaphore(MAX_LOADING)
         self._tabs = asyncio.Semaphore(MAX_TABS)
         self._sites: Dict[str, asyncio.Event] = {}  # set once the first page of the site is over
+        self._site_loading: Dict[str, asyncio.Lock] = {}  # held while a page of the site loads
         self._last_help = 0.0  # when the person last did something in the window
         self._last_left = 0.0  # when they last closed a tab
         self._front: Optional[Job] = None  # whose tab is in front, as far as that is known
@@ -237,6 +238,9 @@ class CaptureWindow:
 
     async def add(self, jobs: Iterable[Job]) -> None:
         """Capture more pages, those of one site after its first one, so that a check needs to be passed only once.
+
+        They also load one after another: a site may break off the connections of a
+        browser that asks for several of its pages at once.
 
         Raises :class:`WindowError` if the window cannot be opened.
         """
@@ -358,7 +362,7 @@ class CaptureWindow:
 
     async def _steps(self, job: Job) -> Optional[Capture]:
         """Open the page, and capture it at once, or when the person has helped; ``None`` if its tabs are closed."""
-        async with self._loading:
+        async with self._site_loading.setdefault(_site(job.url), asyncio.Lock()), self._loading:
             self._set(job, LOADING)
             outcome = await _unless(job.left, self._open(job))
         if isinstance(outcome, Capture) or job.closed.is_set():

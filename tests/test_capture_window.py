@@ -158,26 +158,49 @@ def test_pages_are_captured_by_themselves(run_in_window):
 
 
 def test_tabs_that_open_at_once_leave_each_other_their_files(run_in_window):
-    papers = [f"/paper?{n}" for n in range(8)]
-
     async def steps(run):
-        await run.window.add([run.job("/article"), *map(run.job, papers)])
+        await run.window.add(run.at_sites("/paper", 8))
         await run.window.finish()
 
     run = run_in_window(steps)
-    assert {path: run.stored[path].error or run.stored[path].pdf == PDF for path in papers} == dict.fromkeys(papers, True)
+    assert {site: run.stored[site].error or run.stored[site].pdf == PDF for site in range(8)} == dict.fromkeys(range(8), True)
 
 
-def test_none_of_many_pages_is_left_out(run_in_window, monkeypatch):
-    paths = [f"/page-{number}" for number in range(16)]
-    for number, path in enumerate(paths):
-        monkeypatch.setitem(ROUTES, path, Route(body=ARTICLE, delay=number % 5 / 20))
+def test_the_pages_of_a_site_load_one_after_another(run_in_window, monkeypatch):
+    """A site may refuse a browser that asks for several of its pages at once, as bestbuy.com does."""
+    loading = set()
+
+    def respond(handler) -> Route:
+        alone = not loading
+        loading.add(handler.path)
+        time.sleep(0.3)
+        loading.discard(handler.path)
+        return Route(body=ARTICLE) if alone else Route(403, b"<title>Access denied</title>Access denied")
+
+    paths = [f"/product-{number}" for number in range(5)]
+    for path in paths:
+        monkeypatch.setitem(ROUTES, path, Route(respond=respond))
 
     async def steps(run):
         await run.window.add([run.job(path) for path in paths])
         await run.window.finish()
 
-    assert {states[-1] for states in run_in_window(steps).states.values()} == {STORED}
+    assert {states[-1] for states in run_in_window(steps, patience=1).states.values()} == {STORED}
+
+
+def test_none_of_many_pages_is_left_out(run_in_window, monkeypatch):
+    """More pages than tabs may be open at once, of more sites than may load at once."""
+    for number in range(3):
+        monkeypatch.setitem(ROUTES, f"/page-{number}", Route(body=ARTICLE, delay=number / 10))
+
+    async def steps(run):
+        port = run.site.server.server_port
+        await run.window.add([Job(f"http://site{site}.localhost:{port}/page-{number}", owner=(site, number))
+                              for site in range(6) for number in range(3)])
+        await run.window.finish()
+
+    states = run_in_window(steps).states
+    assert len(states) == 18 and {last for *_, last in states.values()} == {STORED}
 
 
 @pytest.mark.parametrize("path", ["/konto", "/users/sign_in", "/wp-login.php"])

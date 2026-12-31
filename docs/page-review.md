@@ -16,7 +16,7 @@ uv run mind2web2 review <agent_name>
 
 The app opens in your browser with the pages that need attention. Each says what is wrong with it and, in yellow, what the answer cites it for.
 
-1. **Click "Capture … in Chrome".** A window of Google Chrome opens and loads the pages. A page that shows its content is captured at once, and its tab closes.
+1. **Click "Capture … in Chrome".** A window of Google Chrome opens and loads the pages. A page that shows its content is captured at once, and its tab closes. The pages of one site load one after another, since some sites refuse a browser that asks for several pages at once.
 2. **Help with the tabs that stay open.** Each one has a blue panel that says why it waits. Pass the site's check, or log in. Once the tab certainly shows the cited page, it is captured by itself. Otherwise, you tell what to do, in the panel:<br>
    <img src="../assets/review_panel.jpg" alt="A tab with the panel: “The tab shows another page than the cited one”, and the buttons “Open the cited page” and “Capture this tab”" width="640"/>
    - **Open the cited page** leads the tab back to it, for example if the site shows its start page after a login.
