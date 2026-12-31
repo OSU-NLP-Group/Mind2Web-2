@@ -54,6 +54,13 @@ def agent_exists(args: argparse.Namespace) -> bool:
     return args.agent in known
 
 
+def agent_with_folders(args: argparse.Namespace) -> str:
+    """The agent as a command has to name it: with the folders of its answers and its cache, unless they are the usual ones."""
+    return shlex.join([args.agent, *(word for option, folder, usual in (("--cache-dir", args.cache_dir, "cache"),
+                                                                        ("--answers-dir", args.answers_dir, "answers"))
+                                     if str(folder) != usual for word in (option, str(folder)))])
+
+
 def advice_on_pages(args: argparse.Namespace, task_ids: Iterable[str]) -> str:
     """How to fix the cited pages of these tasks that need attention, or "" if there are none.
 
@@ -68,9 +75,7 @@ def advice_on_pages(args: argparse.Namespace, task_ids: Iterable[str]) -> str:
     broken = sum(page.needs_attention and page.status != "pending" for page in cited)
     if not broken:
         return ""
-    agent = shlex.join([args.agent, *(word for option, folder, usual in (("--cache-dir", args.cache_dir, "cache"),
-                                                                         ("--answers-dir", args.answers_dir, "answers"))
-                                      if str(folder) != usual for word in (option, str(folder)))])
+    agent = agent_with_folders(args)
     return (f"{broken} of the {len(cited)} cited pages {'needs' if broken == 1 else 'need'} attention, for example because "
             f"a site refused the browser or asked for a login.\nA claim that needs such a page usually fails, whether it is "
             f"right or not. To capture the pages in a window of Chrome, where you can help:\n"

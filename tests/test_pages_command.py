@@ -99,6 +99,12 @@ def test_show_tells_what_was_captured_and_what_cites_it(command, data, ids, cach
     assert (page["heading"], data("show", B)["heading"], data("show", B)["text"]) == ("The first club", None, None)
 
 
+def test_a_suggested_command_names_the_folders_that_are_not_the_usual_ones(cache, capsys, tmp_path):
+    (tmp_path / "cache").rename(tmp_path / "my pages")
+    assert main(["pages", "list", "agent", "--cache-dir", "my pages"]) == 0
+    assert capsys.readouterr().out.endswith("To capture them again: mind2web2 pages capture agent --cache-dir 'my pages'\n")
+
+
 def test_the_listed_pages_can_be_looked_over_in_small_pictures(command, data, cache, tmp_path):
     cache.put_pdf(C, pdf_bytes("Findings of the paper"))
     cache.record_failure("https://d.example.com/", "HTTP 503")

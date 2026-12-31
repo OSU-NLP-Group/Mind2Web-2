@@ -155,10 +155,10 @@ def _list(args: argparse.Namespace, pages: AgentPages) -> int:
     if sheets:
         print("\nPictures: " + "\n          ".join(dict.fromkeys(sheets.values())))
     if attention:
-        print(f"\nTo capture them again: mind2web2 pages capture {args.agent}")
+        print(f"\nTo capture them again: mind2web2 pages capture {_common.agent_with_folders(args)}")
     elif not args.all:
         print("Problems are found by the text of a page. To look over all pages in small pictures: "
-              f"mind2web2 pages list {args.agent} --all --images <folder>")
+              f"mind2web2 pages list {_common.agent_with_folders(args)} --all --images <folder>")
     return 0
 
 
@@ -299,7 +299,7 @@ def _remove(args: argparse.Namespace, pages: AgentPages) -> int:
         print(f"{'removed' if pages.remove(page) else 'nothing was stored':<8}  {page.id}  {page.url}")
         if page.id != listed.id:
             print(f"The capture of {listed.url} led to that page, and is used for both. To delete it: "
-                  f"mind2web2 pages remove {args.agent} {listed.id}")
+                  f"mind2web2 pages remove {_common.agent_with_folders(args)} {listed.id}")
     return 0
 
 
