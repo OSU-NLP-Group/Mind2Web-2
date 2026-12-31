@@ -24,6 +24,14 @@ RETRY_DELAYS = (1, 2, 4, 8, 16)
 _TRAVEL_MODES = {"driving": "DRIVE", "walking": "WALK", "transit": "TRANSIT"}
 
 
+NO_KEY = "GOOGLE_MAPS_API_KEY is not set, and the eval script of this task needs Google Maps"
+
+
+def key() -> str:
+    """The key of the Google Maps Platform in the environment, or "" if there is none."""
+    return os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
+
+
 class GoogleMapsTool:
     """What Google Maps knows about addresses.
 
@@ -36,9 +44,9 @@ class GoogleMapsTool:
     """
 
     def __init__(self) -> None:
-        self._key = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
+        self._key = key()
         if not self._key:
-            raise HarnessError("GOOGLE_MAPS_API_KEY is not set, and the eval script of this task needs Google Maps")
+            raise HarnessError(NO_KEY)
 
     async def get_city_name(self, address: str, level: str = "locality") -> str:
         """The name of the city of an address, or with the level ``"sublocality"`` of the part of the city."""

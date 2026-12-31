@@ -196,6 +196,23 @@ def test_evaluate_says_at_the_start_which_tasks_lack_google_maps(tmp_path, run_e
     assert "Google Maps" not in capsys.readouterr().out
 
 
+def test_no_judge_request_is_spent_on_a_task_that_lacks_google_maps(tmp_path, run_evaluate, capsys, monkeypatch):
+    """A script asks the judge before it asks Google Maps, and it asks Google Maps only about some answers."""
+    monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
+    for task_id in ("t1", "t2"):
+        script = tmp_path / "scripts" / "2025_10_23" / f"{task_id}.py"
+        script.write_text(TOY_SCRIPT.replace("    return evaluator.get_summary()\n",
+                                             "    from mind2web2 import GoogleMapsTool\n"
+                                             "    if 'address' in answer: GoogleMapsTool()\n"
+                                             "    return evaluator.get_summary()\n"))
+    assert run_evaluate() == 1
+    printed = capsys.readouterr()
+    assert "t1: 0/2 answers scored" in printed.out and "t2: 0/2 answers scored" in printed.out
+    assert printed.err.count("not scored (HarnessError: GOOGLE_MAPS_API_KEY is not set, and the eval script of this "
+                             "task needs Google Maps)") == 4
+    assert FakeJudge.instances[-1].usage.requests == 0
+
+
 def test_evaluate_says_at_the_start_how_many_cited_pages_need_attention(tmp_path, run_evaluate, capsys):
     cache = CacheFileSys(tmp_path / "cache" / "agent" / "t1")
     cache.record_failure("https://a.example/1", "blocked: HTTP 403", blocked=True)
