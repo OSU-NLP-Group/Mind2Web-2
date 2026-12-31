@@ -13,6 +13,7 @@ Core evaluation framework for the Mind2Web-2 benchmark.
 - `Extractor.extract(prompt, template_class, url=None)`: from the answer, or from a page.
 - `Verifier.verify(claim, urls)`: by itself, or against the pages in `urls` until one supports it: the likeliest page first, then two, four, ... at once. Each check is decided by a majority of `EvaluatorConfig.votes`; only as many votes are requested as the leading side still needs.
 - Prompt layout: the rules (system message), then what many requests repeat (task and page, then the answer), then the claim or the instruction. Read `llm_client/CLAUDE.md` before changing the order.
+- The rules (`ANSWER_RULES`, `PAGE_RULES`, `CLAIM_RULES`) hold for every eval script. Three of them come from runs with the real judge, which reads an instruction more literally than its author meant it: the items "mentioned in the answer" are those that it gives in response to the task, not what it mentions in passing; a source given for several items at once is a source of each; a place is the same with or without its region or country. Put what holds for every task there and not into each script, and raise `SCORING_VERSION`.
 - Errors: a `JudgeContentError` fails its check (or empties its extraction) and is recorded in `JudgeUsage.rejections`. Every other error propagates, and `eval_runner` leaves the answer unscored, also if the eval script caught the error.
 
 ### pages.py — The Pages the Judge Sees

@@ -58,9 +58,14 @@ Each check is decided by a majority of three votes. If the first two votes agree
 
 `mind2web2 evaluate` prints the tokens it used and their price at the end. Each result file has them as well, under `judge_usage`.
 
-We estimate $0.10 to $0.30 per answer, so $40 to $110 for three runs on the test set. An answer costs more if it lists many items, since each item is checked. The estimate comes from running all eval scripts on real webpages with a simulated judge, at the list prices of `gpt-6.1-terra`.
+Expect about $130 for three runs on the test set, which are 360 answers. This follows from two measurements with the real judge, at the list prices of `gpt-6.1-terra` (December 2026):
 
-A measurement with the real judge agrees with it (December 2026): 19 answers to nine tasks, those of the example and of the dev set, cost $0.18 on average. The cheapest cost $0.01, an answer without what the task asks for. The most expensive cost $0.59, an answer with five products at three shops each.
+| Answers | Cost per answer | Cheapest | Most expensive |
+| --- | --- | --- | --- |
+| 19 answers to nine tasks: the example and the dev set | $0.18 | $0.01, an answer without what the task asks for | $0.59, an answer with five products at three shops each |
+| 16 answers to 16 tasks of the test set, chosen at random | $0.37 | $0.03 | $1.45, an answer with a list of 52 items |
+
+An answer costs more if it lists many items, since each item is checked. A few such answers decide the average, so the figure for the test set is a rough one.
 
 Most of the input is repeated, because several claims are checked against one page, and each by several votes. The requests are laid out so that OpenAI's prompt cache recognizes the repeated part, which then costs a twentieth of the normal price. In the measurement, 84% of the input was read from the cache.
 
@@ -78,7 +83,7 @@ Some rubrics depend on the current date, for example if a task asks for events i
 
 If the run reaches the rate limit of your OpenAI account, it says so once and goes on as fast as the limit allows. No request fails because of it, and the scores are the same. Only a single request that is larger than the limit of tokens per minute cannot be sent: its answer is left without a score, and the reason names the limit.
 
-This limit, more than the options above, decides how long a run takes. In the measurement, an answer needed 0.7 million input tokens on average, and between 6 thousand and 2 million. Tokens that are read from the prompt cache count towards the limit as well. At a limit of 1 million tokens per minute, 8.5 million tokens took 7.7 minutes. If the answers to the test set need as much, three runs on it take about four hours at this limit.
+This limit, more than the options above, decides how long a run takes. In the measurements, an answer to the dev set needed 0.7 million input tokens on average, and one to the test set 1.4 million, between 50 thousand and 11 million. Tokens that are read from the prompt cache count towards the limit as well. At a limit of 1 million tokens per minute, the 22.6 million tokens of the 16 test-set answers took 23 minutes. So three runs on the test set, about 500 million tokens, take about nine hours at this limit.
 
 ### Answers without a score
 

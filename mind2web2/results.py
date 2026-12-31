@@ -45,7 +45,7 @@ EVAL_DATE_VARIABLE = "MIND2WEB2_EVAL_DATE"
 #: changing an eval script or an :class:`~mind2web2.config.EvaluatorConfig`
 #: default: the prompts in ``eval_toolkit``, how ``pages`` prepares a page for
 #: the judge, what a failed capture means to it, or how rubric scores aggregate.
-SCORING_VERSION = 4
+SCORING_VERSION = 5
 
 
 def eval_date() -> Optional[str]:
