@@ -14,7 +14,8 @@
 
 ### page_info_retrieval.py — Browser Capture
 **`BatchBrowserManager`**: captures pages concurrently in Chromium (patchright). Its docstring says which failures are retried. A page that a site refuses is tried in up to three kinds of browser (`_SharedBrowser`), since sites differ in what they refuse. Try a change to how a browser is started on pages of many sites, Reddit and sites behind Cloudflare among them: what one site wants, another may refuse.
-- `capture(url, logger)` → `Capture`: `pdf`, if the URL serves one, or else `text` (Markdown) and `screenshot` (PNG images of its parts, from top to bottom), and `final_url`, the URL after redirects. After a failure `error` says why, and `blocked` is true if the site refused the browser (`detect_block`).
+- `capture(url, logger)` → `Capture`: `pdf`, if the URL serves one, or else `text` (Markdown) and `screenshot` (PNG images of its parts, from top to bottom), and `final_url`, the URL after redirects. After a failure `error` says why, and `blocked` is true if the site refused the browser: with a page (`detect_block`), or by breaking off the connection (`REFUSAL_ERRORS`).
+- The browser's own error page is never stored. A page may show it also after it has loaded, by leading on to an address that fails, so `Tab.read()` looks for it again.
 - Every kind is the full Chromium with its own user agent, also without a window. Do not make it claim to be another browser: sites compare what a browser says with how it behaves, and refuse those that do not match.
 - Each document that a page receives is paused, to read its status and to take PDFs (`Tab.watch_documents()`). So each URL is requested once, and a PDF is found however it is served.
 - What waits or scrolls is a loop in Python: timers do not run in a page that may not run scripts.

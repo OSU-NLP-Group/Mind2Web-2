@@ -58,6 +58,9 @@ IMAGE_SECONDS = 3
 
 BLOCK_STATUSES = frozenset({401, 403, 407, 999})
 """HTTP statuses of a refusal rather than content (999 is LinkedIn's)."""
+REFUSAL_ERRORS = ("net::ERR_HTTP2_PROTOCOL_ERROR",)
+"""Network errors that are a site's refusal rather than an outage.  With this one, a bot defense breaks off the
+connection of a browser that it does not accept, or that asks for several pages at once (Akamai's, at bestbuy.com)."""
 SHORT_PAGE_CHARS = 3000
 """Only pages with less text than this (in characters) can be judged a refusal or an error page."""
 # Page titles of bot checks and access-denied pages (Cloudflare, Akamai, Imperva, PerimeterX, ...)
@@ -183,8 +186,8 @@ class Capture:
     redirect.
 
     On failure, ``error`` says why; ``blocked`` is true when the site refused
-    the automated browser (see :func:`detect_block`), so that a person may still
-    be able to capture the page.  ``status`` is the HTTP status of the document,
+    the automated browser (see :func:`detect_block` and :data:`REFUSAL_ERRORS`),
+    so that a person may still be able to capture the page.  ``status`` is the HTTP status of the document,
     when one was received.
     """
 
@@ -298,8 +301,9 @@ class BatchBrowserManager:
     * the page stayed blank.
 
     Sites differ in the browsers that they refuse.  A page that was refused (see
-    :func:`detect_block`) is therefore tried in the next kind of browser (see
-    :class:`_SharedBrowser`), which is started when it is first needed.
+    :func:`detect_block` and :data:`REFUSAL_ERRORS`) is therefore tried in the
+    next kind of browser (see :class:`_SharedBrowser`), which is started when it
+    is first needed.
 
     A page that is still loading after a while is captured as far as it has
     loaded.  Pages with other statuses, such as 404, are captured as they
@@ -478,11 +482,19 @@ class Tab:
                 return _error_page(self._status)
             if "Download is starting" in (error or ""):  # as ``wants_file`` has decided
                 return Capture(error="the site sends it as a file to download")
-            return Capture(error=f"navigation failed: {error or 'the browser showed an error page'}")
+            return _not_loaded(error or await self._network_error())
         if error is not None:
             logger.info(f"Navigation error ({error}); capturing what has loaded: {url}")
         await self.settle()
         return None
+
+    async def _network_error(self) -> Optional[str]:
+        """The error of the network that the browser's own error page names, if the tab shows this page."""
+        try:
+            code = re.search(r"\bERR_[A-Z0-9_]+\b", await self.page.evaluate("() => document.body?.innerText || ''"))
+        except PlaywrightError:
+            return None
+        return f"net::{code.group()}" if code else None
 
     async def settle(self) -> None:
         """Wait until the page has loaded, passed a bot check that needs no person, and shows text and what it fetches.
@@ -504,6 +516,8 @@ class Tab:
     async def read(self, judge: bool = True) -> Capture:
         """Capture what the page shows now; without ``judge``, also what reads like a refusal or an error page."""
         page = self.page
+        if "unreachableUrl" in (await self._cdp.send("Page.getFrameTree"))["frameTree"]["frame"]:
+            return _not_loaded(await self._network_error())  # the page has led on to an address from which nothing came
         final_url = page.url  # before scrolling, which some pages answer by changing their URL
         await self._resize(WINDOW["height"])  # somebody may have made the window wider, so that the page is less high
         await self._resize(min(await _scroll_through(page), MAX_HEIGHT))
@@ -757,6 +771,14 @@ async def _scroll_through(page: Page) -> int:
             break
     await page.evaluate(_SCROLL_TO, 0)
     return position["window"]
+
+
+def _not_loaded(error: Optional[str]) -> Capture:
+    """The outcome for a URL of which the browser shows nothing but its own error page, with the network's error."""
+    error = error or "the browser showed an error page"
+    if any(code in error for code in REFUSAL_ERRORS):
+        return Capture(error=f"blocked: it broke off the connection ({error})", blocked=True)
+    return Capture(error=f"navigation failed: {error}")
 
 
 def _error_page(status: int) -> Capture:

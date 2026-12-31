@@ -58,8 +58,12 @@ def html(body: str, title: str = "Page") -> Route:
     return Route(body=f"<!doctype html><title>{title}</title><body style='margin:0'>{body}</body>".encode())
 
 
+NOWHERE = unused_port_url()
+
 OUTCOMES = {
     "/article": Route(body=ARTICLE),
+    "/leads-on-to-nowhere": html(f"One moment<script>setTimeout(() => location.replace('{NOWHERE}'), 300)</script>"),
+    "/refreshes-to-nowhere": html(f"<meta http-equiv='refresh' content='0;url={NOWHERE}'>One moment"),
     "/moved": Route(302, headers={"Location": "/article"}),
     "/forbidden": Route(403, b"<html><head><title>403 Forbidden</title></head><body>Forbidden</body></html>"),
     "/forbidden-without-a-page": Route(403),
@@ -155,6 +159,9 @@ def test_capture_outcomes(captures):
     incomplete = {"ok": False, "blocked": False, "status": 200, "error": "the file did not arrive completely"}
     assert {name: outcome(captures[name]) for name in [*OUTCOMES, "refused"]} == {
         "/article": {"ok": True, "blocked": False, "status": 200, "error": None},
+        # not the browser's own error page, which it shows in their place
+        "/leads-on-to-nowhere": {"ok": False, "blocked": False, "status": None, "error": "navigation failed"},
+        "/refreshes-to-nowhere": {"ok": False, "blocked": False, "status": None, "error": "navigation failed"},
         "/moved": {"ok": True, "blocked": False, "status": 200, "error": None},  # the redirect's target
         "/forbidden": {"ok": False, "blocked": True, "status": 403, "error": "blocked"},
         "/forbidden-without-a-page": {"ok": False, "blocked": True, "status": 403, "error": "blocked"},
@@ -179,6 +186,18 @@ def test_capture_outcomes(captures):
         "/stalled-paper": incomplete,
         "refused": {"ok": False, "blocked": False, "status": None, "error": "navigation failed"},
     }
+
+
+def test_a_failure_names_the_error_of_the_network(captures):
+    assert captures["refused"].error == "navigation failed: net::ERR_CONNECTION_REFUSED"
+    assert captures["/leads-on-to-nowhere"].error == "navigation failed: net::ERR_CONNECTION_REFUSED"
+
+
+def test_a_connection_that_the_site_breaks_off_is_a_refusal():
+    """So that the page is tried in the other kinds of browser, and a person is told that a window may help."""
+    refused = page_info_retrieval._not_loaded("net::ERR_HTTP2_PROTOCOL_ERROR")
+    assert refused.blocked and refused.error == "blocked: it broke off the connection (net::ERR_HTTP2_PROTOCOL_ERROR)"
+    assert not page_info_retrieval._not_loaded("net::ERR_NAME_NOT_RESOLVED").blocked
 
 
 def test_a_page_is_captured_with_what_it_fetches(captures):
