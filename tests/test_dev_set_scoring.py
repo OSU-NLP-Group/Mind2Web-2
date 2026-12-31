@@ -180,6 +180,9 @@ def artists(numbers=range(5), listeners=15.0) -> dict:
             ("one park three times", parks(PARKS[:1] * 3), None, 1 / 3)]),
         ("llava_commit", FakeGoogleMapsTool, [
             ("right", commit(), None, 1),
+            # the commit page lists its authors by their accounts, which the judge has to be told
+            ("an author whom the commit page names by the account only", commit(),
+             r"The page shows that '[^']*' is a contributor", 1),
             ("user names only", commit(real_names=False), None, 0.5),
             ("one of the authors twice", commit(["user0", "user0", "user1", "user2", "user3"]), None, 0.9)]),
         ("nyc_sport_event", NewYorkMaps, [
