@@ -40,14 +40,15 @@ class ExtractedArtists(BaseModel):
 # --------------------------------------------------------------------------- #
 def prompt_extract_artists() -> str:
     return """
-    Please extract information about music artists mentioned in the answer. For each artist, extract:
+    Please extract the music artists that the answer identifies in response to the task, in the order in which it lists them. For each artist, extract:
     1. The artist's name
     2. The URL to their Spotify profile
     3. Their monthly listeners count on Spotify (convert to millions as a number, e.g., "12 million" → 12)
     4. The URL to a playlist that contains their song
     5. The title of their song that appears in the playlist
     
-    Extract this information for ALL artists mentioned in the answer, even if there are more than 5.
+    Extract this information for ALL artists that the answer identifies, even if there are more than 5.
+    Do not extract an artist whom the answer mentions only in passing, for example as a second performer of another artist's song, or as the creator of a playlist.
     
     If any field is missing for an artist, set it to null. For monthly listeners, extract just the number in millions (e.g., 15 for "15 million").
     """
