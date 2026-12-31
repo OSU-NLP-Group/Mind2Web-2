@@ -196,6 +196,15 @@ def test_evaluate_says_at_the_start_which_tasks_lack_google_maps(tmp_path, run_e
     assert "Google Maps" not in capsys.readouterr().out
 
 
+def test_ctrl_c_ends_a_run_without_a_traceback(run_evaluate, capsys, monkeypatch):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(evaluate_command, "evaluate_tasks", interrupted)
+    assert run_evaluate() == 130
+    assert capsys.readouterr().err.endswith("\nInterrupted. What is finished is kept: run the command again to go on.\n")
+
+
 def test_no_judge_request_is_spent_on_a_task_that_lacks_google_maps(tmp_path, run_evaluate, capsys, monkeypatch):
     """A script asks the judge before it asks Google Maps, and it asks Google Maps only about some answers."""
     monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
