@@ -18,6 +18,7 @@
 - Every kind is the full Chromium with its own user agent, also without a window. Do not make it claim to be another browser: sites compare what a browser says with how it behaves, and refuse those that do not match.
 - Each document that a page receives is paused, to read its status and to take PDFs (`Tab.watch_documents()`). So each URL is requested once, and a PDF is found however it is served.
 - What waits or scrolls is a loop in Python: timers do not run in a page that may not run scripts.
+- A page is captured once it has loaded, shows text, and has fetched nothing for a moment (`Tab.settle()`, at most `FETCH_SECONDS`). A web app shows its frame at once, which has text, and what it is about only when its own requests have been answered. Only the main frame's requests for documents, styles, scripts, and data count (`FETCHES`): media, event streams, and sockets may stay open as long as the page does.
 - `Tab` is one page while it is captured. The crawler and the window for people (`capture_window.py`) both capture with it, so that a page is stored the same way by either.
 - `Tab.watch_input()` notices what a person does in a page, through a function that the page's own scripts cannot see. The browser reports a click before the document to which it leads. Do not ask the page instead: `page.evaluate()` gets no answer while the next document is on its way.
 - A tab that crashes gives no answer any more, not even an error, so `Tab` closes it at once.

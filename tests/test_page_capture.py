@@ -21,7 +21,7 @@ LOGGER = logging.getLogger("test")
 
 NAVIGATION_TIMEOUT = 8
 """Seconds; generous, so that a loaded machine still loads the local pages in time."""
-WAITS = {"TEXT_SECONDS": 1, "IMAGE_SECONDS": 1, "CHALLENGE_SECONDS": 10, "PART_SECONDS": 1}
+WAITS = {"TEXT_SECONDS": 1, "IMAGE_SECONDS": 1, "CHALLENGE_SECONDS": 10, "PART_SECONDS": 1, "FETCH_SECONDS": 4}
 """How long the captures wait for what the local pages show at once or never."""
 CHALLENGE_SECONDS = 4
 """When the local bot check passes: later than a page with little text is captured, so that the capture shows
@@ -112,7 +112,17 @@ LAYOUTS = {  # of which a picture of the window and the plain HTML would not sho
                         "</script>"),
     "/paper-in-a-frame": html("<h1>About the paper</h1><iframe src='/paper'></iframe>"),
 }
-ROUTES = OUTCOMES | PAPERS | LAYOUTS
+FRAME = "<nav>" + "<a href='/article'>Your library</a> " * 40 + "</nav><main id='main'></main>"
+"""What a web app shows at once: enough text for a page, but not what the page is about."""
+APPS = {  # which get what they show by requests of their own
+    "/app-that-fetches": html(FRAME + "<script>fetch('/data').then((r) => r.text())"
+                                      ".then((text) => { main.textContent = text })</script>"),
+    "/app-that-fetches-twice": html(FRAME + "<script>fetch('/data').then(() => fetch('/data')).then((r) => r.text())"
+                                            ".then((text) => { main.textContent = text })</script>"),
+    "/app-that-keeps-a-request-open": html(FRAME + "<main>Shown at once</main><script>fetch('/hang')</script>"),
+    "/data": Route(body=b"19.7M monthly listeners", headers={"Content-Type": "text/plain"}, delay=1.2),
+}
+ROUTES = OUTCOMES | PAPERS | LAYOUTS | APPS
 
 
 def outcome(capture) -> dict:
@@ -169,6 +179,16 @@ def test_capture_outcomes(captures):
         "/stalled-paper": incomplete,
         "refused": {"ok": False, "blocked": False, "status": None, "error": "navigation failed"},
     }
+
+
+def test_a_page_is_captured_with_what_it_fetches(captures):
+    """A web app shows its frame at once, and what it is about only when its requests have been answered."""
+    assert "19.7M monthly listeners" in captures["/app-that-fetches"].text
+    assert "19.7M monthly listeners" in captures["/app-that-fetches-twice"].text
+
+
+def test_a_request_that_stays_open_does_not_keep_a_page_from_being_captured(captures):
+    assert "Shown at once" in captures["/app-that-keeps-a-request-open"].text
 
 
 def test_a_captured_page_has_its_text_and_a_screenshot(captures):
